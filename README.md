@@ -4,7 +4,7 @@
 
 Byngonet is the native device communication and coordination system for Sorabbyngo OS. It connects independently operating devices through authenticated, encrypted and explicitly authorized communication.
 
-It supports local and remote device discovery, pairing, direct and relayed connectivity, mesh coordination, remote-resource access, transfer and synchronization transport, and device management.
+It is designed to support local and remote device discovery, pairing, direct connectivity, optional rendezvous and encrypted relay, remote-resource access, transfer and synchronization transport, and optional decentralized mesh coordination. Mesh, relay and other advanced capabilities remain subject to implementation and verification.
 
 Byngonet provides communication and coordination infrastructure. It does not own AI reasoning, filesystem semantics, local hardware drivers or the final authorization decisions for resources on a receiving device.
 
@@ -18,9 +18,9 @@ Its responsibilities include:
 - Per-user device pairing and relationship management.
 - Privacy-preserving local and remote discovery.
 - Mutual device authentication and secure pairing.
-- Direct connections, rendezvous and encrypted relay transport.
+- Direct connections, with rendezvous and encrypted relay as planned capabilities pending implementation.
 - Connection and session lifecycle management.
-- Decentralized mesh coordination.
+- Optional decentralized mesh coordination (implementation pending).
 - Remote-resource discovery, requests and reservations.
 - Bounded, integrity-verified data transfer.
 - Synchronization record transport.
@@ -48,18 +48,18 @@ Offline synchronization records can be queued and reconciled when connectivity r
 
 ### 2.3 Privacy-first discovery
 
-Network discovery and advertising are disabled until requested or explicitly configured.
+Network discovery and advertising must remain disabled by default until requested or explicitly configured.
 
 - No continuous presence broadcasting by default.
 - No continuous background scanning by default.
-- Local discovery uses temporary request-response sessions.
-- Remote discovery uses optional, temporary rendezvous.
-- Rendezvous identifiers are temporary and rotating.
-- Discovery exposes only the minimum necessary metadata.
-- Discovery results are untrusted candidates, not authenticated peers.
-- Discovery does not automatically establish trust or grant permissions.
+- Local discovery must use temporary request-response sessions.
+- Remote discovery is designed to use optional, temporary rendezvous; provider implementation remains subject to verification.
+- Rendezvous identifiers must be temporary and rotating.
+- Discovery must expose only the minimum necessary metadata.
+- Discovery results must be treated as untrusted candidates, not authenticated peers.
+- Discovery must never automatically establish trust or grant permissions.
 
-Remote rendezvous may be provided by official Sorabbyngo infrastructure, self-hosted services or compatible third-party providers. A provider does not become the device identity or authorization authority.
+The architecture permits rendezvous providers operated by Sorabbyngo, self-hosted services or compatible third parties; provider implementation remains subject to verification. A provider does not become the device identity or authorization authority.
 
 ### 2.4 Explicit trust and authorization
 
@@ -101,17 +101,17 @@ Device identity is device-wide. Pairing relationships and user preferences are i
 
 ### Discovery Service
 
-Coordinates temporary local discovery and optional remote rendezvous.
+Defines coordination for temporary local discovery and planned optional remote rendezvous.
 
-Local discovery can use supported adapters such as BLE or Wi-Fi Direct. Remote discovery can use replaceable rendezvous providers without creating a public searchable device directory.
+Local discovery can use supported adapters such as BLE or Wi-Fi Direct. Remote discovery is designed to support replaceable rendezvous providers without creating a public searchable device directory; implementation remains subject to verification.
 
 ### Connection Manager
 
 Negotiates and manages connection paths, sessions, reconnection and lifecycle.
 
-Direct communication is preferred when available. Encrypted relay is a fallback when permitted and configured.
+Direct communication is preferred when available. Encrypted relay fallback is planned and remains unimplemented.
 
-Persistent connections are supported for explicitly configured trusted devices. Reconnection requires authentication and bounded retry behavior.
+Persistent connections are an intended capability for explicitly configured trusted devices; implementation and verification remain pending. Reconnection must require authentication and bounded retry behavior.
 
 ### Transport Manager
 
@@ -121,9 +121,9 @@ The protocol uses versioned schemas, bounded framing, strict validation and repl
 
 ### Mesh Manager
 
-Coordinates authenticated peer connections, reachability, paths, reconnection and multi-device coordination.
+The planned Mesh Manager is intended to coordinate authenticated peer connections, reachability, path selection, reconnection and multi-device coordination.
 
-Mesh participation, gateway behavior and relay participation require explicit configuration. Mesh roles do not confer authority over another device.
+Mesh participation, gateway behavior and relay participation require explicit configuration. These capabilities remain subject to protocol, security and resource-policy design and implementation. Mesh roles do not confer authority over another device.
 
 ### Remote Resource Manager
 
@@ -184,9 +184,9 @@ The recovery phrase authorizes establishment of a replacement identity; it does 
 
 ## 5. Connectivity and Mesh
 
-Byngonet supports direct local and remote connections, optional rendezvous and encrypted relay fallback.
+The architecture defines direct local and remote connections, optional rendezvous and encrypted relay fallback. Relay implementation remains pending.
 
-Relay providers forward encrypted traffic and cannot decrypt sessions, impersonate devices or grant capabilities.
+A future relay implementation must forward encrypted traffic without decrypting sessions, impersonating devices or granting capabilities.
 
 Users and administrators can configure relay providers, limits and participation policies. Provider replacement must not change device identity or existing trust relationships.
 
@@ -199,7 +199,7 @@ Connection loss and recovery must preserve security:
 - Expose connection and path status.
 - Recover interrupted operations safely.
 
-The mesh is decentralized. Optional coordination services do not become mandatory central authorities.
+The architecture defines an optional decentralized peer mesh. Participation, gateway roles and relay behavior require explicit configuration; they do not create mandatory central authorities. Mesh implementation remains pending.
 
 ## 6. Remote Resources and Transfer
 
@@ -210,9 +210,11 @@ Examples include:
 - `storage.read`
 - `storage.write`
 - `hardware.sensor.read`
-- `compute.execute`
+- `compute.task.request`
 - `network.gateway`
 - `sync.exchange`
+
+A `compute.task.request` grant permits requests only for predefined, supported task types exposed through an approved task interface on the receiving device. The receiving device validates each request, applies its own authorization and resource limits, and may reject it. This capability does not permit arbitrary executable payloads, arbitrary commands, unrestricted remote code execution or executable-agent migration. Local AI and agent execution remains under AION.
 
 Each capability grant is scoped to its target device, resource, operation, expiry and applicable limits.
 

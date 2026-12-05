@@ -101,18 +101,24 @@ Its responsibilities include:
 - Handling connection failures and interrupted transfers.
 - Reporting transport and delivery outcomes.
 - Enforcing message and resource limits.
-Potential transport technologies include QUIC, TCP, UDP, Bluetooth Low
-Energy, and Wi-Fi Direct.
+The intended IP transport design uses QUIC as the primary transport
+and TCP as a fallback. QUIC operates over UDP/IP; UDP is its network
+underlay, not a separate Byngonet transport.
 
-These are candidates for evaluation, not a declaration that all are
-selected, integrated, or available in the current implementation.
+Native Bluetooth/BLE adapters may support suitable nearby-device
+operations. Wi-Fi Direct may establish an IP link used by QUIC or TCP;
+it is a connectivity mechanism, not a separate transport protocol.
+
+Transport availability depends on platform support and verified
+implementation. This document does not claim that these transports
+are already implemented.
 
 Transport selection must account for platform support, security, reliability,
 performance, power consumption, and the requirements of each operation.
 ## Mesh Layer
 
-The Mesh Layer coordinates communication paths between participating
-devices.
+The planned Mesh Layer is intended to coordinate communication paths
+between participating devices. Mesh implementation remains pending.
 
 Its intended responsibilities include:
 - Peer connectivity coordination.
@@ -125,7 +131,8 @@ Mesh participation must not imply unrestricted forwarding or automatic
 access to another device's resources.
 
 Relaying and multi-hop behavior remain subject to explicit protocol,
-security, and resource-policy design.
+security, and resource-policy design and implementation. They must not
+be represented as available features until verified.
 ## Discovery
 
 Discovery identifies potentially reachable devices and communication

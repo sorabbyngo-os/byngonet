@@ -50,8 +50,8 @@ synchronization, storage and management.
        |                                          |
        | Local transports                         |
        | Direct remote transports                 |
-       | NAT traversal                            |
-       | Optional encrypted relay                 |
+       | NAT traversal (planned)                  |
+       | Optional encrypted relay (planned)        |
        +------------------------------------------+
                             |
                     REMOTE BYNGONET
@@ -110,11 +110,11 @@ pairing. Pairing does not automatically authorize remote capabilities.
 ### 4.3 Discovery Service
 Coordinates nearby and remote discovery.
 
-Responsibilities:
+Required design responsibilities:
 - User-initiated discovery sessions.
 - Temporary local discovery.
 - Optional BLE and Wi-Fi Direct adapters.
-- Remote rendezvous.
+- Planned integration with optional remote rendezvous providers; implementation pending verification.
 - Rotating temporary identifiers.
 - Discovery expiry and cancellation.
 - Rate limiting and replay protection.
@@ -125,15 +125,15 @@ Coordinates communication paths and sessions.
 Responsibilities:
 - Direct local connections.
 - Direct remote connections.
-- NAT traversal.
-- Encrypted relay fallback.
+- Planned NAT traversal, subject to implementation and verification.
+- Planned encrypted relay fallback; implementation pending.
 - Connection negotiation.
 - Session establishment and termination.
-- Reconnection and bounded retry with controlled backoff.
+- Reconnection must require authentication and use bounded retries with controlled backoff.
 - Configurable persistent or on-demand connections.
 - Idle timeouts and power-saving behavior.
 - Network-change handling.
-- Direct or encrypted-relay path preferences.
+- Direct-path preferences and planned encrypted-relay path preferences.
 - Connection health, path reporting and concurrency limits.
 Reconnection requires authentication. It does not silently establish
 new trust.
@@ -143,23 +143,34 @@ Provides a common interface to supported network transports.
 Transport adapters do not independently establish device trust or
 grant resource permissions.
 
-Candidate transports include QUIC, TCP, UDP, BLE and Wi-Fi Direct.
-Their use depends on protocol suitability, security review and
-platform support.
+The intended IP transport design uses QUIC as the primary transport
+and TCP as a fallback. QUIC operates over UDP/IP; UDP is its network
+underlay, not a separate Byngonet transport.
 
-No candidate is considered a finalized implementation commitment
-merely because it appears in this architecture.
+Native Bluetooth/BLE adapters may support suitable nearby-device
+operations. Wi-Fi Direct may establish an IP link used by QUIC or TCP;
+it is a connectivity mechanism, not a separate transport protocol.
+
+Actual availability depends on platform support and verified
+implementation. This architecture does not claim that these transports
+are already implemented.
 ### 4.6 Mesh Manager
-Coordinates decentralized peer connectivity.
+The planned Mesh Manager is intended to coordinate optional
+decentralized peer connectivity. Mesh implementation remains pending.
 
-Responsibilities:
+Intended responsibilities:
 - Authenticated peer connections.
 - Reachability information.
 - Path selection and maintenance.
-- Configured gateway participation.
+- Explicitly configured gateway participation.
 - Reconnection.
 - Multi-device coordination.
 - Resource and rate limits.
+
+Relay and multi-hop behavior require explicit protocol, security and
+resource-policy design. Mesh participation does not grant resource
+permissions or unrestricted forwarding.
+
 The Mesh Manager does not own AI decisions, filesystem semantics,
 device authorization policy or permission grants.
 ### 4.7 Remote Resource Manager
@@ -414,8 +425,8 @@ It must:
 Persistent connections to explicitly configured trusted devices may
 be maintained according to connection, power, concurrency and
 idle-timeout policies. Other paired devices connect on request unless
-configured otherwise. Reconnection uses bounded retries and backoff,
-requires authentication and establishes a newly validated session.
+configured otherwise. Reconnection must use bounded retries and backoff, require authentication, and
+establish a newly validated session.
 Persistent connection settings do not enable discovery or public
 presence advertising.
 

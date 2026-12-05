@@ -42,7 +42,7 @@ Byngonet owns:
 - Authenticated device-to-device sessions.
 - Local and remote connection management.
 - Network transport adapters.
-- Decentralized device mesh coordination.
+- Planned decentralized device mesh coordination (implementation pending).
 - Remote resource discovery and coordination.
 - Secure transfer transport.
 - Synchronization record transport.
@@ -74,8 +74,7 @@ Devices remain independently manageable and independently secure.
 No mandatory central controller owns device identity, pairing,
 authorization or resource permissions.
 
-Optional rendezvous, relay and coordination services extend connectivity
-but do not become security authorities.
+Optional rendezvous and relay services are designed to extend connectivity, subject to implementation and verification; they must not become security authorities.
 
 ### 4.3 Privacy-first discovery
 
@@ -148,31 +147,31 @@ It must not be treated directly as an encryption key.
 
 ## 6. Connectivity and Discovery
 
-Byngonet supports nearby and remote device discovery through a unified
+Byngonet is architected to support nearby and remote device discovery through a unified
 Discovery Service.
 
 Nearby discovery may use temporary request-response mechanisms and
 supported BLE or Wi-Fi Direct adapters.
 
-Remote discovery uses optional, temporary rendezvous providers.
+Remote discovery is designed to use optional, temporary rendezvous providers; implementation remains subject to verification.
 
-There is no mandatory public searchable device directory.
+The architecture must not require a public searchable device directory.
 
-Rendezvous identifiers are temporary and rotating. Discovery metadata
-is minimized, rate-limited and expires.
+Rendezvous identifiers must be temporary and rotating. Discovery metadata
+must be minimized, rate-limited and expire.
 
 The Connection Manager prefers direct local or remote communication.
-NAT traversal is supported where available. An encrypted relay may be
-used as a fallback when permitted by configuration.
+NAT traversal is a planned capability, subject to implementation and
+verification. Encrypted relay fallback is also planned and is not yet implemented.
 
-Relay providers forward encrypted traffic and do not become identity,
-authorization or decryption authorities.
+A future relay implementation must forward encrypted traffic without
+becoming an identity, authorization or decryption authority.
 
 ## 7. Mesh and Remote Resources
 
-Byngonet supports a decentralized peer mesh.
+Byngonet is designed to support an optional decentralized peer mesh; implementation remains pending.
 
-Previously paired devices may reconnect automatically under configured
+Previously paired devices are intended to reconnect automatically under configured
 policies. Mesh participation, gateway operation, relay participation
 and resource sharing require explicit configuration.
 
