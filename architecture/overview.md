@@ -171,8 +171,13 @@ becoming an identity, authorization or decryption authority.
 
 Byngonet is designed to support an optional decentralized peer mesh; implementation remains pending.
 
-Previously paired devices are intended to reconnect automatically under configured
-policies. Mesh participation, gateway operation, relay participation
+Previously paired devices are intended to reconnect automatically under configured policies.
+
+Reconnection must authenticate the device again and apply current
+session and resource authorization. A previous pairing relationship
+does not itself authorize a new session or remote resource access.
+
+Mesh participation, gateway operation, relay participation
 and resource sharing require explicit configuration.
 
 Superdevice functionality is consolidated into Byngonet as its Remote

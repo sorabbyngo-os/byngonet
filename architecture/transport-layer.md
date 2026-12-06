@@ -111,6 +111,10 @@ Bluetooth and BLE may support:
 Bluetooth is not assumed to provide the same bandwidth or capabilities as
 an IP network.
 
+Bluetooth is not an IP transport. QUIC and TCP operate over IP
+connectivity and must not be treated as transports over Bluetooth
+or BLE links.
+
 Bulk transfers and sustained high-throughput communication should use an
 appropriate IP-capable connection when available.
 
@@ -226,6 +230,12 @@ increase in permissions.
 ## Security and Resource Boundaries
 
 Every transport adapter must operate within the Byngonet security model.
+
+Transport selection, fallback and reconnection must not bypass
+peer authentication, pairing, session authorization or the
+receiving device's resource authorization. Establishing a
+transport connection does not itself grant access to remote
+resources.
 
 The transport layer must support:
 - Authenticated communication sessions.

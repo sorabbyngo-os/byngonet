@@ -106,7 +106,21 @@ The receiving device's resource-owning service retains final
 authorization authority. AION governance does not override this
 enforcement boundary.
 
-## 7. Capability Tokens
+## 7. Local IPC Authentication and Authorization
+
+Local Byngonet clients are authenticated using OS process credentials
+and Unix Domain Socket permissions.
+
+The Byngonet daemon applies service-side authorization to every local
+API operation, evaluating the requesting OS identity and the permitted
+operation and resource scope.
+
+Authorization to invoke a local Byngonet operation does not grant
+access to a remote resource. Every remote resource request remains
+subject to authorization by the receiving device's resource-owning
+OS service.
+
+## 8. Capability Tokens
 
 Capability tokens may represent narrowly scoped, time-bounded
 permissions for specific operations.
@@ -121,7 +135,7 @@ the receiving resource owner's authorization checks.
 The token format, issuer, validation rules, delegation model and
 revocation mechanism require a dedicated specification.
 
-## 8. Replay Protection and Resource Limits
+## 9. Replay Protection and Resource Limits
 
 Authenticated protocol messages must use appropriate sequence,
 nonce or equivalent freshness mechanisms.
@@ -135,7 +149,7 @@ concurrent sessions, transfer resources and other configured limits.
 Malformed input, authentication failures and authorization failures
 must not create trusted relationships or grant resource access.
 
-## 9. Security Ownership and Monitoring
+## 10. Security Ownership and Monitoring
 
 - Byngonet owns device communication, identity relationships,
   authenticated sessions and secure transport.
@@ -150,7 +164,7 @@ must not create trusted relationships or grant resource access.
 No component may use pairing or session establishment to bypass
 the receiving device's resource authorization boundary.
 
-## 10. Implementation Status
+## 11. Implementation Status
 
 This document defines intended security responsibilities and
 requirements. It does not claim that production identity management,

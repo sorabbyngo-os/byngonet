@@ -121,6 +121,10 @@ Byngonet does not provide remote shell access or arbitrary remote execution.
 
 ## Incremental Synchronization
 
+Synchronization records must preserve the causal and version metadata
+required by the owning service to evaluate changes. Timestamps alone
+must not be treated as sufficient evidence of causal ordering.
+
 Synchronization should transfer only the data or changes required to bring
 authorized endpoints toward the appropriate shared state.
 
@@ -142,14 +146,15 @@ protocol specification and implementation review.
 
 ## Filesystem Conflict Boundaries
 
-Byngonet may transport competing changes and the metadata needed by
-SorabbyngoFS to evaluate them.
+Byngonet transports competing changes and the metadata needed by
+SorabbyngoFS to evaluate them. SorabbyngoFS owns conflict detection,
+configurable resolution policies, and application of the resulting
+filesystem state.
 
-It must not independently choose a winning filesystem version, overwrite
-conflicting data, or define filesystem merge semantics.
-
-SorabbyngoFS is responsible for conflict detection, resolution policy,
-and application of the resulting filesystem state.
+When a conflict cannot be resolved safely, preserving both versions
+is the non-destructive fallback. Byngonet must not independently
+choose a winning filesystem version, overwrite conflicting data, or
+define filesystem merge semantics.
 
 Other synchronization domains must likewise be resolved by their
 respective owning services.

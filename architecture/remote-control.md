@@ -40,8 +40,8 @@ local Byngonet interface.
 
 Before the request is sent:
 
-- The local Capability Broker checks the requesting component's permission
-  to initiate the operation.
+- Byngonet local IPC/API authorization checks whether the requesting component may
+  initiate the operation.
 - The requested operation and resource scope are constrained.
 - Applicable user consent and local policy requirements are evaluated.
 - AI-initiated operations are subject to AION governance.
@@ -66,7 +66,7 @@ passes through an AI component.
 ```mermaid
 flowchart TD
     A["User or Authorized Application"] --> B["Optional Chameha Interface"]
-    A --> C["Local Capability Broker"]
+    A --> C["Byngonet Local IPC / API Authorization"]
     B --> D["AION Governance for AI-Initiated Operations"]
     D --> C
     C --> E["Byngonet Local API"]

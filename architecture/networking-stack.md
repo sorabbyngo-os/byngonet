@@ -6,7 +6,7 @@ The Byngonet networking stack describes the conceptual layers through which
 applications and authorized system services communicate with other
 Sorabbyngo OS devices.
 
-The stack separates application-facing interfaces, capability mediation,
+The stack separates application-facing interfaces, local IPC authorization,
 device communication APIs, transport, peer coordination, discovery,
 and network interface access.
 
@@ -19,7 +19,7 @@ layer or transport has been implemented.
 Applications and System Services
                 |
                 v
-        Capability Broker
+   Local IPC / API Authorization
                 |
                 v
            Byngonet API
@@ -52,21 +52,20 @@ They request defined operations such as:
 - Coordinating synchronization delivery.
 Applications must not access internal transport or peer-management
 implementation details as an alternative to the supported API.
-## Capability Broker
+## Local IPC and API Authorization
 
-The Capability Broker mediates access to Byngonet operations according
-to the applicable local capability and permission policies.
+The Byngonet daemon authenticates local clients using OS process
+credentials, socket permissions and its service-side authorization
+boundary.
 
-Its responsibilities include:
-- Checking whether the requesting component may initiate an operation.
-- Restricting access to the requested operation and resource scope.
-- Supporting revocation and expiration of granted capabilities.
-- Preventing unauthorized applications from bypassing service interfaces.
-A capability grant is not universal device trust and does not automatically
-authorize access on a remote device.
+Authorization checks determine whether a local user, application or
+system component may invoke a supported Byngonet operation. Access is
+restricted to the permitted operation and resource scope. Applicable
+grants remain narrow, revocable and subject to expiration.
 
-The receiving service that owns a remote resource remains the final
-authority for local authorization and enforcement.
+These checks do not grant access to a remote resource. The receiving
+device's resource-owning OS service remains the final authority for
+resource authorization and enforcement.
 ## Byngonet API
 
 The Byngonet API exposes supported device communication capabilities
@@ -120,6 +119,10 @@ performance, power consumption, and the requirements of each operation.
 The planned Mesh Layer is intended to coordinate communication paths
 between participating devices. Mesh implementation remains pending.
 
+The Mesh Layer coordinates eligible communication paths and peer
+connectivity. The Transport Layer establishes and manages communication
+sessions over the selected paths.
+
 Its intended responsibilities include:
 - Peer connectivity coordination.
 - Selection among eligible communication paths.
@@ -164,6 +167,10 @@ Potential interfaces include:
 - Bluetooth.
 - Wi-Fi Direct.
 - Supported virtual or relayed network paths.
+
+Bluetooth is a native communication interface and does not itself
+provide IP connectivity. QUIC and TCP require an IP-capable interface;
+Bluetooth links use a suitable native Bluetooth adapter.
 The availability of an interface depends on the device hardware, operating
 environment, configuration, and applicable permissions.
 

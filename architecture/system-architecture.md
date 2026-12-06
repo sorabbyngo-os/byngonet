@@ -226,13 +226,18 @@ reference, content hash, change type, schema version and causal
 metadata. Delivery is authenticated, integrity-protected and
 idempotent. Records remain durable until acknowledged or reconciled.
 Wall-clock timestamps alone do not establish causal order.
-SorabbyngoFS owns filesystem consistency and conflict semantics.
+SorabbyngoFS owns filesystem consistency, conflict detection and
+configurable conflict-resolution policies. If a conflict cannot be
+resolved safely, preserving both versions is the non-destructive
+fallback. Byngonet transports causal/version metadata and competing
+changes; it does not select or apply filesystem conflict policies.
 Other components retain ownership of their own data.
 ### 4.10 Authorization Integration
 Byngonet authenticates peers, validates requests and enforces its
-own service-side IPC/API authorization boundary. The resource-owning
-OS service on the receiving device remains the final authority over
-its resources.
+own service-side IPC/API authorization boundary. This boundary
+controls access to Byngonet's local API; it does not grant access to
+remote resources. The resource-owning OS service on the receiving
+device remains the final authority over its resources.
 
 
 AION provides policy governance for AI-initiated operations.
