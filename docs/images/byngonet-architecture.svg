@@ -1,0 +1,98 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1200" height="780" viewBox="0 0 1200 780" role="img" aria-labelledby="title desc">
+  <title id="title">Byngonet eight-process architecture</title>
+  <desc id="desc">The operating system service manager supervises the Byngonet supervisor, which coordinates seven independent Rust processes: security, core, network, transfer, sync, storage and filesystem broker. The processes communicate through defined local interfaces.</desc>
+
+  <defs>
+    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#080d12"/>
+      <stop offset="1" stop-color="#101c24"/>
+    </linearGradient>
+    <linearGradient id="accent" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0" stop-color="#087f78"/>
+      <stop offset="1" stop-color="#20c8b5"/>
+    </linearGradient>
+    <marker id="arrow" markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+      <path d="M0 0 L10 5 L0 10 Z" fill="#20c8b5"/>
+    </marker>
+    <style>
+      .heading { fill:#f2f7f8; font-family:Arial,sans-serif; font-size:29px; font-weight:700; }
+      .subtitle { fill:#a8bdc3; font-family:Arial,sans-serif; font-size:15px; }
+      .box { fill:#14232c; stroke:#20b8aa; stroke-width:2; rx:13; }
+      .supervisor { fill:#123b3b; stroke:#39dfc8; stroke-width:2.5; rx:14; }
+      .name { fill:#f1fbfa; font-family:Arial,sans-serif; font-size:18px; font-weight:700; text-anchor:middle; }
+      .detail { fill:#b5c9ce; font-family:Arial,sans-serif; font-size:13px; text-anchor:middle; }
+      .small { fill:#8faeb5; font-family:Arial,sans-serif; font-size:13px; }
+      .line { fill:none; stroke:#20b8aa; stroke-width:2; marker-end:url(#arrow); }
+      .ipc { fill:none; stroke:#668d94; stroke-width:1.6; stroke-dasharray:7 7; }
+    </style>
+  </defs>
+
+  <rect width="1200" height="780" fill="url(#bg)"/>
+  <path d="M28 28 H1172 V752 H28 Z" fill="none" stroke="#25414a" stroke-width="1"/>
+
+  <text x="600" y="62" class="heading" text-anchor="middle">BYNGONET</text>
+  <text x="600" y="91" class="subtitle" text-anchor="middle">Eight coordinated Rust processes · Intended architecture</text>
+
+  <rect x="410" y="120" width="380" height="62" class="box"/>
+  <text x="600" y="146" class="name">Sorabbyngo OS service manager</text>
+  <text x="600" y="166" class="detail">Starts and supervises the Byngonet supervisor</text>
+
+  <path d="M600 182 V218" class="line"/>
+
+  <rect x="410" y="220" width="380" height="72" class="supervisor"/>
+  <text x="600" y="249" class="name">byngonet-supervisor</text>
+  <text x="600" y="271" class="detail">Lifecycle · health · dependencies · controlled restarts</text>
+
+  <path d="M600 292 V322 H190 V354" class="line"/>
+  <path d="M600 322 H485 V354" class="line"/>
+  <path d="M600 322 H895 V354" class="line"/>
+  <path d="M600 322 H1010 V535 H895 V555" class="line"/>
+  <path d="M600 322 H190 V535 H485 V555" class="line"/>
+  <path d="M600 322 H600 V555" class="line"/>
+  <path d="M600 322 H1010 V354" class="line"/>
+
+  <rect x="55" y="355" width="270" height="105" class="box"/>
+  <text x="190" y="392" class="name">byngonet-security</text>
+  <text x="190" y="419" class="detail">Identity · Owner Authority</text>
+  <text x="190" y="439" class="detail">Membership · Capabilities · Revocation</text>
+
+  <rect x="350" y="355" width="270" height="105" class="box"/>
+  <text x="485" y="392" class="name">byngonet-core</text>
+  <text x="485" y="419" class="detail">Coordination · Operation routing</text>
+  <text x="485" y="439" class="detail">Remote Resource Manager</text>
+
+  <rect x="645" y="355" width="270" height="105" class="box"/>
+  <text x="780" y="392" class="name">byngonet-network</text>
+  <text x="780" y="419" class="detail">Discovery · Rendezvous · Connections</text>
+  <text x="780" y="439" class="detail">Transport · Direct and relay paths</text>
+
+  <rect x="940" y="355" width="205" height="105" class="box"/>
+  <text x="1042" y="392" class="name">byngonet-transfer</text>
+  <text x="1042" y="419" class="detail">Secure transfer</text>
+  <text x="1042" y="439" class="detail">Delivery · Resume · Integrity</text>
+
+  <rect x="55" y="555" width="270" height="105" class="box"/>
+  <text x="190" y="592" class="name">byngonet-storage</text>
+  <text x="190" y="619" class="detail">Persistent state · History</text>
+  <text x="190" y="639" class="detail">Integrity · Retention · Recovery</text>
+
+  <rect x="350" y="555" width="270" height="105" class="box"/>
+  <text x="485" y="592" class="name">byngonet-sync</text>
+  <text x="485" y="619" class="detail">Change tracking · Causal versions</text>
+  <text x="485" y="639" class="detail">Conflict detection · Reconciliation</text>
+
+  <rect x="645" y="555" width="270" height="105" class="box"/>
+  <text x="780" y="592" class="name">byngonet-fs-broker</text>
+  <text x="780" y="619" class="detail">Scoped local file access</text>
+  <text x="780" y="639" class="detail">Native filesystem boundary</text>
+
+  <path d="M325 407 H350" class="ipc"/>
+  <path d="M620 407 H645" class="ipc"/>
+  <path d="M915 407 H940" class="ipc"/>
+  <path d="M190 460 V555" class="ipc"/>
+  <path d="M485 460 V555" class="ipc"/>
+  <path d="M780 460 V555" class="ipc"/>
+
+  <text x="600" y="705" class="subtitle" text-anchor="middle">Defined local interfaces · Bounded Protobuf IPC over Unix domain sockets</text>
+  <text x="600" y="731" class="small" text-anchor="middle">Conceptual process and supervision boundaries — not an implementation-status claim</text>
+</svg>

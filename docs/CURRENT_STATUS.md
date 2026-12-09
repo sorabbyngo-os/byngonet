@@ -23,7 +23,8 @@ The approved architecture establishes:
 - Remote resource coordination subject to authorization by the
   resource-owning device.
 - Secure file and data transfer.
-- Durable synchronization delivery with acknowledgements.
+- Synchronization management, including change tracking, causal and version metadata,
+  conflict handling, and durable delivery with acknowledgements.
 - Local IPC and controlled APIs for system components and applications.
 - Offline-capable core operation.
 
@@ -32,9 +33,10 @@ AI reasoning, planning or orchestration; those responsibilities belong
 to AION. AION governance does not override authorization enforced by
 the receiving device.
 
-SorabbyngoFS owns filesystem consistency and conflict resolution.
-Other components retain responsibility for the consistency of their
-own data.
+Byngonet owns device communication, coordination and synchronization for
+supported Byngonet-managed data. Native filesystems retain their filesystem
+semantics, while owning services retain responsibility for application-specific
+data semantics and authorization.
 
 ## 3. Documentation Status
 
@@ -90,7 +92,7 @@ The work ahead is organized into these stages:
 6. Implement bounded, integrity-verified transfer and durable
    synchronization delivery.
 7. Implement local IPC, APIs, SDKs, management and operational events.
-8. Integrate with AION, SorabbyngoFS, Sentinel, HAL and other relevant
+8. Integrate with AION, Sentinel, HAL, ObjectSpace and other relevant
    Sorabbyngo OS components.
 9. Complete security, malformed-input, replay, authorization, recovery,
    multi-user isolation, lifecycle and cross-device integration tests.

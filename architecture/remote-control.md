@@ -40,8 +40,10 @@ local Byngonet interface.
 
 Before the request is sent:
 
-- Byngonet local IPC/API authorization checks whether the requesting component may
-  initiate the operation.
+- Byngonet local IPC/API authorization checks whether the requesting
+  component may initiate the operation.
+- Local authorization does not grant access to resources on the receiving
+  device.
 - The requested operation and resource scope are constrained.
 - Applicable user consent and local policy requirements are evaluated.
 - AI-initiated operations are subject to AION governance.
@@ -122,7 +124,16 @@ When a request arrives:
 - The operation is rejected if authorization or validation fails.
 - Only an explicitly authorized operation is passed to the appropriate
   system service or hardware interface.
+
 Authorization must be evaluated by the service that owns the resource.
+The resource-owning authority decides whether requested permission may be
+granted. Where a capability credential is required, `byngonet-security`
+handles its cryptographic issuance, validation and revocation within that
+authorized scope; it does not independently approve access.
+
+`byngonet-core` coordinates remote resource operations but cannot grant
+resource permissions.
+
 A remote capability claim, pairing relationship, AION decision, or
 administrator status on the requesting device must not independently grant
 access.
@@ -139,7 +150,9 @@ The receiving service determines which operations are available and how
 they are executed.
 
 Where hardware abstraction is required, the receiving device may use HAL
-or another supported local system interface.
+or another supported local system interface. HAL exposes supported local
+hardware operations under the receiving device's own policy and access
+controls. Byngonet does not directly control arbitrary remote hardware.
 
 Examples of possible resource operations include:
 - Reading an explicitly shared device status.
@@ -173,6 +186,11 @@ must be handled explicitly.
 
 Operations that may be retried must use appropriate idempotency or durable
 deduplication mechanisms to prevent unintended repeated effects.
+
+Queued or replayed requests must be revalidated against current membership,
+revocation state, capability validity and receiving-device policy. An
+authorization decision made before an offline interval must not automatically
+authorize execution after reconnection.
 
 Sensitive response data must remain within the authorized resource and
 user scope.

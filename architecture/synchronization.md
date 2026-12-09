@@ -2,16 +2,16 @@
 
 ## Purpose
 
-Byngonet provides the communication and delivery mechanisms required to
-synchronize data between authorized Sorabbyngo OS devices.
+Byngonet provides synchronization between authorized Sorabbyngo OS
+devices. Its responsibilities include change tracking, causal and version
+metadata, offline delivery, event replay, incremental transfer, delivery
+acknowledgement, conflict detection and safe reconciliation for supported
+Byngonet-managed data.
 
-Its synchronization responsibilities cover offline delivery, event replay,
-incremental transfer, delivery acknowledgement, and coordination with
-services that own the data being synchronized.
-
-Byngonet transports synchronization data. It does not independently define
-filesystem consistency or decide how conflicting filesystem changes are
-resolved.
+Byngonet does not replace native filesystem semantics or take ownership of
+arbitrary application data models. Native filesystems retain their filesystem
+semantics, and owning services retain their application-specific data
+semantics and authorization responsibilities.
 
 ## Architectural Ownership
 
@@ -19,6 +19,10 @@ resolved.
 
 Byngonet owns:
 
+- Synchronization management for supported Byngonet-managed data.
+- Change tracking and incremental synchronization.
+- Causal metadata and version-history management.
+- Conflict detection, safe reconciliation and conflict preservation.
 - Synchronization transport between authorized devices.
 - Durable handling of outbound synchronization work.
 - Delivery acknowledgement and retry coordination.
@@ -27,18 +31,16 @@ Byngonet owns:
 - Incremental transfer of required changes.
 - Session and peer coordination for synchronization operations.
 
-### SorabbyngoFS
+### Native Filesystems and Owning Services
 
-SorabbyngoFS owns:
+Native filesystems retain responsibility for their own filesystem semantics,
+consistency and integrity requirements. The Byngonet filesystem broker
+provides controlled access to local filesystem operations.
 
-- Filesystem semantics and consistency.
-- File and directory conflict detection.
-- Conflict resolution policy and resulting filesystem state.
-- Application of accepted filesystem changes.
-- Filesystem-specific recovery and integrity requirements.
-
-Byngonet must not silently resolve filesystem conflicts or independently
-declare competing filesystem states to be authoritative.
+Services that own application data retain responsibility for their data
+models, application-specific merge semantics and authorization decisions.
+Byngonet synchronization must not assume ownership of arbitrary application
+data or silently override the policies of those services.
 
 ### AION and Other Components
 
@@ -146,18 +148,18 @@ protocol specification and implementation review.
 
 ## Filesystem Conflict Boundaries
 
-Byngonet transports competing changes and the metadata needed by
-SorabbyngoFS to evaluate them. SorabbyngoFS owns conflict detection,
-configurable resolution policies, and application of the resulting
-filesystem state.
+The Byngonet synchronization subsystem detects competing changes and
+uses causal and version metadata to determine their relationship. For
+supported Byngonet-managed data, it performs reconciliation only where
+the relevant semantics and safe resolution rules are explicitly defined.
 
-When a conflict cannot be resolved safely, preserving both versions
-is the non-destructive fallback. Byngonet must not independently
-choose a winning filesystem version, overwrite conflicting data, or
-define filesystem merge semantics.
+When a conflict cannot be resolved safely, preserving both versions is the
+non-destructive fallback. Byngonet must not silently overwrite conflicting
+data or invent application-specific merge semantics.
 
-Other synchronization domains must likewise be resolved by their
-respective owning services.
+Native filesystems retain their filesystem semantics. Owning services retain
+authority over application-specific data semantics and decisions that fall
+outside the synchronization rules explicitly supported by Byngonet.
 
 ## Persistence and Recovery
 
@@ -173,8 +175,10 @@ The implementation must define:
 - How storage limits and cleanup are enforced.
 - How interrupted transfers resume or restart safely.
 
-Local metadata storage and remote synchronization schemas are separate
-interfaces. Using CBOR for both does not make them the same protocol.
+Local IPC uses bounded, length-prefixed Protobuf messages. Remote
+synchronization uses versioned Protobuf schemas. These are separate
+interfaces and schema contracts; sharing a serialization format does not
+make them the same protocol.
 
 ## Security and Resource Limits
 
@@ -200,10 +204,12 @@ security.
 
 This document describes intended architecture, not proof of implementation.
 
-The existing Python synchronization code and incomplete Rust prototypes
-are legacy material requiring review or replacement. They must not be
-assumed to satisfy the durability, delivery, security, recovery, or
-incremental-transfer requirements described here.
+Existing Python synchronization code and incomplete Rust prototypes
+are legacy material, not the intended production runtime. Legacy Python
+implementation must be retired or replaced; it must not be carried into the
+Rust-based OS runtime. Existing prototypes must not be assumed to satisfy
+the durability, delivery, security, recovery, or incremental-transfer
+requirements described here.
 
 Production implementation, protocol specification, integration, and
 security testing remain pending.

@@ -69,8 +69,9 @@ It is intended for communication over:
 - Wi-Fi Direct IP connections.
 - Ethernet networks.
 - Other supported IP networks.
-QUIC provides encrypted transport, multiplexed streams, and connection
-management capabilities.
+QUIC provides encrypted transport through its integrated TLS 1.3
+handshake, along with multiplexed streams and connection management
+capabilities.
 
 Byngonet should use QUIC for normal device-to-device communication where
 both endpoints support it and network conditions permit.
@@ -89,8 +90,8 @@ be established or is unavailable.
 TCP fallback must preserve the security requirements of the Byngonet
 communication protocol.
 
-The TCP path must provide authenticated and encrypted sessions using an
-approved secure protocol configuration.
+The TCP path must provide authenticated and encrypted sessions using
+TLS 1.3 and the approved Byngonet identity-authentication procedures.
 
 Fallback must not silently downgrade to plaintext communication or bypass
 identity verification.
@@ -119,8 +120,10 @@ Bulk transfers and sustained high-throughput communication should use an
 appropriate IP-capable connection when available.
 
 Bluetooth link security alone must not be treated as proof of Byngonet
-device identity or authorization. Byngonet must maintain its own
-authenticated device and session security requirements.
+device identity or authorization. Bluetooth pairing or connection bootstrap
+does not itself establish Byngonet membership or grant resource access.
+Byngonet must maintain its own authenticated device and session security
+requirements, including explicit owner approval where required.
 
 Bluetooth adapters must respect user-controlled discovery and advertising
 settings.
@@ -180,7 +183,9 @@ have no route to that relay.
 
 Relays must not be trusted with the authority to grant device identity,
 pairing, or resource permissions. End-to-end session security must remain
-under the control of the communicating devices.
+under the control of the communicating devices. A relay may forward encrypted
+traffic but must not terminate the end-to-end security context or access
+plaintext application payloads.
 
 Relay discovery, selection, deployment, privacy, and failure handling
 require further specification.
@@ -221,8 +226,10 @@ The intended preference is:
 Wi-Fi Direct may provide the IP connection used by QUIC or TCP. It is not
 a separate replacement for those IP transport protocols.
 
-Transport changes and reconnection must preserve the authenticated device
-relationship and enforce fresh session security as required.
+Transport changes and reconnection must establish a newly authenticated
+session, revalidate peer identity, current membership and revocation state,
+and re-evaluate resource authorization. An earlier session or transport
+connection must not preserve authorization automatically.
 
 A failed connection must not cause an insecure fallback or an implicit
 increase in permissions.

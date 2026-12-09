@@ -74,9 +74,11 @@ Defines delivery of synchronization records between devices,
 including operation identifiers, causal metadata, acknowledgements,
 idempotency, retry and delivery state.
 
-Byngonet provides transport and delivery mechanisms. SorabbyngoFS
-owns filesystem consistency and conflict resolution. Other components
-own the consistency semantics of their respective data.
+Byngonet owns synchronization management for supported Byngonet-managed
+data, including change tracking, causal and version metadata, conflict
+detection, safe reconciliation and preservation of unresolved conflicts.
+Native filesystems retain their filesystem semantics, and owning services
+retain application-specific data semantics.
 
 Delivery replay and retry must be distinguished from replay attacks
 against authenticated protocol messages.
@@ -107,8 +109,9 @@ Protocol families must follow common requirements:
 - Bounded queues, backpressure and defined failure behavior.
 - Compatibility and migration rules for protocol evolution.
 
-Local IPC schemas are separate from remote protocol schemas, even
-where both use CBOR serialization.
+Local IPC uses bounded, length-prefixed Protobuf messages. Remote
+protocols use versioned Protobuf schemas. These remain separate schema
+contracts even though they use the same serialization format.
 
 ## 4. Implementation Status
 

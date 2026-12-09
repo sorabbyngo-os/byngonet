@@ -1,0 +1,36 @@
+[package]
+name = "byngonet"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.85"
+description = "Secure, privacy-preserving device-to-device communication for Sorabbyngo OS"
+license = "MIT"
+
+[lib]
+name = "byngonet"
+path = "src/lib.rs"
+
+[dependencies]
+
+[dependencies.ed25519-dalek]
+version = "2.2"
+features = ["zeroize"]
+
+[dependencies.sha2]
+version = "0.10"
+
+[dependencies.getrandom]
+version = "0.3"
+
+[dependencies.x25519-dalek]
+version = "2.0"
+features = ["static_secrets", "zeroize"]
+
+[dependencies.hkdf]
+version = "0.12"
+
+[dependencies.chacha20poly1305]
+version = "0.10"
+
+[dependencies.zeroize]
+version = "1.8"
