@@ -80,8 +80,20 @@ pub struct HandshakeFinish {
 /// An authenticated remote device.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedPeer {
-    pub node_id: NodeId,
-    pub public_key: [u8; 32],
+    node_id: NodeId,
+    public_key: [u8; 32],
+}
+
+impl AuthenticatedPeer {
+    /// Return the authenticated peer's canonical node identifier.
+    pub fn node_id(&self) -> NodeId {
+        self.node_id
+    }
+
+    /// Return the authenticated peer's Ed25519 public key.
+    pub fn public_key(&self) -> &[u8; 32] {
+        &self.public_key
+    }
 }
 
 /// State retained by the initiating device.

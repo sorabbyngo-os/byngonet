@@ -126,7 +126,9 @@ impl SessionHandshake {
         identity: &DeviceIdentity,
         peer: &AuthenticatedPeer,
     ) -> Result<(Self, SessionOffer), SessionError> {
-        if identity.node_id() == peer.node_id || derive_node_id(&peer.public_key) != peer.node_id {
+        if identity.node_id() == peer.node_id()
+            || derive_node_id(peer.public_key()) != peer.node_id()
+        {
             return Err(SessionError::IdentityMismatch);
         }
 
@@ -144,7 +146,7 @@ impl SessionHandshake {
         let mut offer = SessionOffer {
             version: SESSION_VERSION,
             node_id: identity.node_id(),
-            peer_id: peer.node_id,
+            peer_id: peer.node_id(),
             ephemeral_public_key,
             nonce,
             signature: [0u8; 64],
@@ -154,7 +156,7 @@ impl SessionHandshake {
 
         let state = Self {
             local_id: identity.node_id(),
-            peer_id: peer.node_id,
+            peer_id: peer.node_id(),
             ephemeral_secret,
             local_offer: offer.clone(),
         };
@@ -174,23 +176,23 @@ impl SessionHandshake {
     ) -> Result<SecureSession, SessionError> {
         if identity.node_id() != self.local_id
             || identity.node_id() != self.local_offer.node_id
-            || peer.node_id != self.peer_id
-            || derive_node_id(&peer.public_key) != peer.node_id
+            || peer.node_id() != self.peer_id
+            || derive_node_id(peer.public_key()) != peer.node_id()
         {
             return Err(SessionError::IdentityMismatch);
         }
 
         if remote_offer.version != SESSION_VERSION
-            || remote_offer.node_id != peer.node_id
+            || remote_offer.node_id != peer.node_id()
             || remote_offer.peer_id != identity.node_id()
-            || derive_node_id(&peer.public_key) != remote_offer.node_id
+            || derive_node_id(peer.public_key()) != remote_offer.node_id
         {
             return Err(SessionError::IdentityMismatch);
         }
 
         let signature = ed25519_dalek::Signature::from_bytes(&remote_offer.signature);
 
-        DeviceIdentity::verify(&peer.public_key, &remote_offer.signing_bytes(), &signature)
+        DeviceIdentity::verify(peer.public_key(), &remote_offer.signing_bytes(), &signature)
             .map_err(|_| SessionError::InvalidSignature)?;
 
         if remote_offer.ephemeral_public_key == [0u8; 32] {
@@ -221,7 +223,7 @@ impl SessionHandshake {
 
         // The lower NodeId always sends with the first key.
         // The higher NodeId always sends with the second key.
-        let (send_key, receive_key) = if identity.node_id() < peer.node_id {
+        let (send_key, receive_key) = if identity.node_id() < peer.node_id() {
             (
                 key_material[..32].try_into().unwrap(),
                 key_material[32..].try_into().unwrap(),
@@ -237,7 +239,7 @@ impl SessionHandshake {
 
         Ok(SecureSession {
             local_id: identity.node_id(),
-            peer_id: peer.node_id,
+            peer_id: peer.node_id(),
             session_id,
             send_key,
             receive_key,
@@ -364,6 +366,7 @@ fn make_aad(session_id: &[u8; 32], sequence: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::dsoftbus::handshake::{InitiatorHandshake, ResponderHandshake};
 
     fn authenticated_pair() -> (
         DeviceIdentity,
@@ -374,15 +377,10 @@ mod tests {
         let alice = DeviceIdentity::generate().unwrap();
         let bob = DeviceIdentity::generate().unwrap();
 
-        let alice_peer = AuthenticatedPeer {
-            node_id: bob.node_id(),
-            public_key: bob.public_key(),
-        };
-
-        let bob_peer = AuthenticatedPeer {
-            node_id: alice.node_id(),
-            public_key: alice.public_key(),
-        };
+        let (alice_state, hello) = InitiatorHandshake::start(&alice).unwrap();
+        let (bob_state, response) = ResponderHandshake::accept(&bob, hello).unwrap();
+        let (finish, alice_peer) = alice_state.complete(&alice, response).unwrap();
+        let bob_peer = bob_state.complete(finish).unwrap();
 
         (alice, bob, alice_peer, bob_peer)
     }
