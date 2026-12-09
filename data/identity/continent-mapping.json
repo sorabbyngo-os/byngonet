@@ -1,0 +1,1511 @@
+{
+  "continent_markers": [
+    "AF",
+    "AS",
+    "EU",
+    "NA",
+    "SA",
+    "OC",
+    "AN"
+  ],
+  "country_code_standard": "ISO 3166-1 alpha-2",
+  "entries": [
+    {
+      "alpha2": "AD",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Andorra"
+    },
+    {
+      "alpha2": "AE",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "United Arab Emirates"
+    },
+    {
+      "alpha2": "AF",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Afghanistan"
+    },
+    {
+      "alpha2": "AG",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Antigua and Barbuda"
+    },
+    {
+      "alpha2": "AI",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Anguilla"
+    },
+    {
+      "alpha2": "AL",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Albania"
+    },
+    {
+      "alpha2": "AM",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Armenia"
+    },
+    {
+      "alpha2": "AO",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Angola"
+    },
+    {
+      "alpha2": "AQ",
+      "classification_source": "sorabbyngo-antarctica-override",
+      "continent": "AN",
+      "name": "Antarctica"
+    },
+    {
+      "alpha2": "AR",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Argentina"
+    },
+    {
+      "alpha2": "AS",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "American Samoa"
+    },
+    {
+      "alpha2": "AT",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Austria"
+    },
+    {
+      "alpha2": "AU",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Australia"
+    },
+    {
+      "alpha2": "AW",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Aruba"
+    },
+    {
+      "alpha2": "AX",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Åland Islands"
+    },
+    {
+      "alpha2": "AZ",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Azerbaijan"
+    },
+    {
+      "alpha2": "BA",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Bosnia and Herzegovina"
+    },
+    {
+      "alpha2": "BB",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Barbados"
+    },
+    {
+      "alpha2": "BD",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Bangladesh"
+    },
+    {
+      "alpha2": "BE",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Belgium"
+    },
+    {
+      "alpha2": "BF",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Burkina Faso"
+    },
+    {
+      "alpha2": "BG",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Bulgaria"
+    },
+    {
+      "alpha2": "BH",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Bahrain"
+    },
+    {
+      "alpha2": "BI",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Burundi"
+    },
+    {
+      "alpha2": "BJ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Benin"
+    },
+    {
+      "alpha2": "BL",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Saint Barthélemy"
+    },
+    {
+      "alpha2": "BM",
+      "classification_source": "un-m49-subregion-021",
+      "continent": "NA",
+      "name": "Bermuda"
+    },
+    {
+      "alpha2": "BN",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Brunei Darussalam"
+    },
+    {
+      "alpha2": "BO",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Bolivia, Plurinational State of"
+    },
+    {
+      "alpha2": "BQ",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Bonaire, Sint Eustatius and Saba"
+    },
+    {
+      "alpha2": "BR",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Brazil"
+    },
+    {
+      "alpha2": "BS",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Bahamas"
+    },
+    {
+      "alpha2": "BT",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Bhutan"
+    },
+    {
+      "alpha2": "BV",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Bouvet Island"
+    },
+    {
+      "alpha2": "BW",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Botswana"
+    },
+    {
+      "alpha2": "BY",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Belarus"
+    },
+    {
+      "alpha2": "BZ",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Belize"
+    },
+    {
+      "alpha2": "CA",
+      "classification_source": "un-m49-subregion-021",
+      "continent": "NA",
+      "name": "Canada"
+    },
+    {
+      "alpha2": "CC",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Cocos (Keeling) Islands"
+    },
+    {
+      "alpha2": "CD",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Congo, The Democratic Republic of the"
+    },
+    {
+      "alpha2": "CF",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Central African Republic"
+    },
+    {
+      "alpha2": "CG",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Congo"
+    },
+    {
+      "alpha2": "CH",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Switzerland"
+    },
+    {
+      "alpha2": "CI",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Côte d'Ivoire"
+    },
+    {
+      "alpha2": "CK",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Cook Islands"
+    },
+    {
+      "alpha2": "CL",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Chile"
+    },
+    {
+      "alpha2": "CM",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Cameroon"
+    },
+    {
+      "alpha2": "CN",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "China"
+    },
+    {
+      "alpha2": "CO",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Colombia"
+    },
+    {
+      "alpha2": "CR",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Costa Rica"
+    },
+    {
+      "alpha2": "CU",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Cuba"
+    },
+    {
+      "alpha2": "CV",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Cabo Verde"
+    },
+    {
+      "alpha2": "CW",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Curaçao"
+    },
+    {
+      "alpha2": "CX",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Christmas Island"
+    },
+    {
+      "alpha2": "CY",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Cyprus"
+    },
+    {
+      "alpha2": "CZ",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Czechia"
+    },
+    {
+      "alpha2": "DE",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Germany"
+    },
+    {
+      "alpha2": "DJ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Djibouti"
+    },
+    {
+      "alpha2": "DK",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Denmark"
+    },
+    {
+      "alpha2": "DM",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Dominica"
+    },
+    {
+      "alpha2": "DO",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Dominican Republic"
+    },
+    {
+      "alpha2": "DZ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Algeria"
+    },
+    {
+      "alpha2": "EC",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Ecuador"
+    },
+    {
+      "alpha2": "EE",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Estonia"
+    },
+    {
+      "alpha2": "EG",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Egypt"
+    },
+    {
+      "alpha2": "EH",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Western Sahara"
+    },
+    {
+      "alpha2": "ER",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Eritrea"
+    },
+    {
+      "alpha2": "ES",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Spain"
+    },
+    {
+      "alpha2": "ET",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Ethiopia"
+    },
+    {
+      "alpha2": "FI",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Finland"
+    },
+    {
+      "alpha2": "FJ",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Fiji"
+    },
+    {
+      "alpha2": "FK",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Falkland Islands (Malvinas)"
+    },
+    {
+      "alpha2": "FM",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Micronesia, Federated States of"
+    },
+    {
+      "alpha2": "FO",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Faroe Islands"
+    },
+    {
+      "alpha2": "FR",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "France"
+    },
+    {
+      "alpha2": "GA",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Gabon"
+    },
+    {
+      "alpha2": "GB",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "United Kingdom"
+    },
+    {
+      "alpha2": "GD",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Grenada"
+    },
+    {
+      "alpha2": "GE",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Georgia"
+    },
+    {
+      "alpha2": "GF",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "French Guiana"
+    },
+    {
+      "alpha2": "GG",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Guernsey"
+    },
+    {
+      "alpha2": "GH",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Ghana"
+    },
+    {
+      "alpha2": "GI",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Gibraltar"
+    },
+    {
+      "alpha2": "GL",
+      "classification_source": "un-m49-subregion-021",
+      "continent": "NA",
+      "name": "Greenland"
+    },
+    {
+      "alpha2": "GM",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Gambia"
+    },
+    {
+      "alpha2": "GN",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Guinea"
+    },
+    {
+      "alpha2": "GP",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Guadeloupe"
+    },
+    {
+      "alpha2": "GQ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Equatorial Guinea"
+    },
+    {
+      "alpha2": "GR",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Greece"
+    },
+    {
+      "alpha2": "GS",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "South Georgia and the South Sandwich Islands"
+    },
+    {
+      "alpha2": "GT",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Guatemala"
+    },
+    {
+      "alpha2": "GU",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Guam"
+    },
+    {
+      "alpha2": "GW",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Guinea-Bissau"
+    },
+    {
+      "alpha2": "GY",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Guyana"
+    },
+    {
+      "alpha2": "HK",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Hong Kong"
+    },
+    {
+      "alpha2": "HM",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Heard Island and McDonald Islands"
+    },
+    {
+      "alpha2": "HN",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Honduras"
+    },
+    {
+      "alpha2": "HR",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Croatia"
+    },
+    {
+      "alpha2": "HT",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Haiti"
+    },
+    {
+      "alpha2": "HU",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Hungary"
+    },
+    {
+      "alpha2": "ID",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Indonesia"
+    },
+    {
+      "alpha2": "IE",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Ireland"
+    },
+    {
+      "alpha2": "IL",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Israel"
+    },
+    {
+      "alpha2": "IM",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Isle of Man"
+    },
+    {
+      "alpha2": "IN",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "India"
+    },
+    {
+      "alpha2": "IO",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "British Indian Ocean Territory"
+    },
+    {
+      "alpha2": "IQ",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Iraq"
+    },
+    {
+      "alpha2": "IR",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Iran, Islamic Republic of"
+    },
+    {
+      "alpha2": "IS",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Iceland"
+    },
+    {
+      "alpha2": "IT",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Italy"
+    },
+    {
+      "alpha2": "JE",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Jersey"
+    },
+    {
+      "alpha2": "JM",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Jamaica"
+    },
+    {
+      "alpha2": "JO",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Jordan"
+    },
+    {
+      "alpha2": "JP",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Japan"
+    },
+    {
+      "alpha2": "KE",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Kenya"
+    },
+    {
+      "alpha2": "KG",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Kyrgyzstan"
+    },
+    {
+      "alpha2": "KH",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Cambodia"
+    },
+    {
+      "alpha2": "KI",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Kiribati"
+    },
+    {
+      "alpha2": "KM",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Comoros"
+    },
+    {
+      "alpha2": "KN",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Saint Kitts and Nevis"
+    },
+    {
+      "alpha2": "KP",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Korea, Democratic People's Republic of"
+    },
+    {
+      "alpha2": "KR",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Korea, Republic of"
+    },
+    {
+      "alpha2": "KW",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Kuwait"
+    },
+    {
+      "alpha2": "KY",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Cayman Islands"
+    },
+    {
+      "alpha2": "KZ",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Kazakhstan"
+    },
+    {
+      "alpha2": "LA",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Lao People's Democratic Republic"
+    },
+    {
+      "alpha2": "LB",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Lebanon"
+    },
+    {
+      "alpha2": "LC",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Saint Lucia"
+    },
+    {
+      "alpha2": "LI",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Liechtenstein"
+    },
+    {
+      "alpha2": "LK",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Sri Lanka"
+    },
+    {
+      "alpha2": "LR",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Liberia"
+    },
+    {
+      "alpha2": "LS",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Lesotho"
+    },
+    {
+      "alpha2": "LT",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Lithuania"
+    },
+    {
+      "alpha2": "LU",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Luxembourg"
+    },
+    {
+      "alpha2": "LV",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Latvia"
+    },
+    {
+      "alpha2": "LY",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Libya"
+    },
+    {
+      "alpha2": "MA",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Morocco"
+    },
+    {
+      "alpha2": "MC",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Monaco"
+    },
+    {
+      "alpha2": "MD",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Moldova, Republic of"
+    },
+    {
+      "alpha2": "ME",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Montenegro"
+    },
+    {
+      "alpha2": "MF",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Saint Martin (French part)"
+    },
+    {
+      "alpha2": "MG",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Madagascar"
+    },
+    {
+      "alpha2": "MH",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Marshall Islands"
+    },
+    {
+      "alpha2": "MK",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "North Macedonia"
+    },
+    {
+      "alpha2": "ML",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Mali"
+    },
+    {
+      "alpha2": "MM",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Myanmar"
+    },
+    {
+      "alpha2": "MN",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Mongolia"
+    },
+    {
+      "alpha2": "MO",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Macao"
+    },
+    {
+      "alpha2": "MP",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Northern Mariana Islands"
+    },
+    {
+      "alpha2": "MQ",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Martinique"
+    },
+    {
+      "alpha2": "MR",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Mauritania"
+    },
+    {
+      "alpha2": "MS",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Montserrat"
+    },
+    {
+      "alpha2": "MT",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Malta"
+    },
+    {
+      "alpha2": "MU",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Mauritius"
+    },
+    {
+      "alpha2": "MV",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Maldives"
+    },
+    {
+      "alpha2": "MW",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Malawi"
+    },
+    {
+      "alpha2": "MX",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Mexico"
+    },
+    {
+      "alpha2": "MY",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Malaysia"
+    },
+    {
+      "alpha2": "MZ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Mozambique"
+    },
+    {
+      "alpha2": "NA",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Namibia"
+    },
+    {
+      "alpha2": "NC",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "New Caledonia"
+    },
+    {
+      "alpha2": "NE",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Niger"
+    },
+    {
+      "alpha2": "NF",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Norfolk Island"
+    },
+    {
+      "alpha2": "NG",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Nigeria"
+    },
+    {
+      "alpha2": "NI",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Nicaragua"
+    },
+    {
+      "alpha2": "NL",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Netherlands"
+    },
+    {
+      "alpha2": "NO",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Norway"
+    },
+    {
+      "alpha2": "NP",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Nepal"
+    },
+    {
+      "alpha2": "NR",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Nauru"
+    },
+    {
+      "alpha2": "NU",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Niue"
+    },
+    {
+      "alpha2": "NZ",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "New Zealand"
+    },
+    {
+      "alpha2": "OM",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Oman"
+    },
+    {
+      "alpha2": "PA",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "Panama"
+    },
+    {
+      "alpha2": "PE",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Peru"
+    },
+    {
+      "alpha2": "PF",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "French Polynesia"
+    },
+    {
+      "alpha2": "PG",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Papua New Guinea"
+    },
+    {
+      "alpha2": "PH",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Philippines"
+    },
+    {
+      "alpha2": "PK",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Pakistan"
+    },
+    {
+      "alpha2": "PL",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Poland"
+    },
+    {
+      "alpha2": "PM",
+      "classification_source": "un-m49-subregion-021",
+      "continent": "NA",
+      "name": "Saint Pierre and Miquelon"
+    },
+    {
+      "alpha2": "PN",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Pitcairn"
+    },
+    {
+      "alpha2": "PR",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Puerto Rico"
+    },
+    {
+      "alpha2": "PS",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Palestine, State of"
+    },
+    {
+      "alpha2": "PT",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Portugal"
+    },
+    {
+      "alpha2": "PW",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Palau"
+    },
+    {
+      "alpha2": "PY",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Paraguay"
+    },
+    {
+      "alpha2": "QA",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Qatar"
+    },
+    {
+      "alpha2": "RE",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Réunion"
+    },
+    {
+      "alpha2": "RO",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Romania"
+    },
+    {
+      "alpha2": "RS",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Serbia"
+    },
+    {
+      "alpha2": "RU",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Russian Federation"
+    },
+    {
+      "alpha2": "RW",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Rwanda"
+    },
+    {
+      "alpha2": "SA",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Saudi Arabia"
+    },
+    {
+      "alpha2": "SB",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Solomon Islands"
+    },
+    {
+      "alpha2": "SC",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Seychelles"
+    },
+    {
+      "alpha2": "SD",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Sudan"
+    },
+    {
+      "alpha2": "SE",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Sweden"
+    },
+    {
+      "alpha2": "SG",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Singapore"
+    },
+    {
+      "alpha2": "SH",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Saint Helena, Ascension and Tristan da Cunha"
+    },
+    {
+      "alpha2": "SI",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Slovenia"
+    },
+    {
+      "alpha2": "SJ",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Svalbard and Jan Mayen"
+    },
+    {
+      "alpha2": "SK",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Slovakia"
+    },
+    {
+      "alpha2": "SL",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Sierra Leone"
+    },
+    {
+      "alpha2": "SM",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "San Marino"
+    },
+    {
+      "alpha2": "SN",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Senegal"
+    },
+    {
+      "alpha2": "SO",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Somalia"
+    },
+    {
+      "alpha2": "SR",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Suriname"
+    },
+    {
+      "alpha2": "SS",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "South Sudan"
+    },
+    {
+      "alpha2": "ST",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Sao Tome and Principe"
+    },
+    {
+      "alpha2": "SV",
+      "classification_source": "un-m49-intermediate-region-013",
+      "continent": "NA",
+      "name": "El Salvador"
+    },
+    {
+      "alpha2": "SX",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Sint Maarten (Dutch part)"
+    },
+    {
+      "alpha2": "SY",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Syrian Arab Republic"
+    },
+    {
+      "alpha2": "SZ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Eswatini"
+    },
+    {
+      "alpha2": "TC",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Turks and Caicos Islands"
+    },
+    {
+      "alpha2": "TD",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Chad"
+    },
+    {
+      "alpha2": "TF",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "French Southern Territories"
+    },
+    {
+      "alpha2": "TG",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Togo"
+    },
+    {
+      "alpha2": "TH",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Thailand"
+    },
+    {
+      "alpha2": "TJ",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Tajikistan"
+    },
+    {
+      "alpha2": "TK",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Tokelau"
+    },
+    {
+      "alpha2": "TL",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Timor-Leste"
+    },
+    {
+      "alpha2": "TM",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Turkmenistan"
+    },
+    {
+      "alpha2": "TN",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Tunisia"
+    },
+    {
+      "alpha2": "TO",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Tonga"
+    },
+    {
+      "alpha2": "TR",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Türkiye"
+    },
+    {
+      "alpha2": "TT",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Trinidad and Tobago"
+    },
+    {
+      "alpha2": "TV",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Tuvalu"
+    },
+    {
+      "alpha2": "TW",
+      "classification_source": "sorabbyngo-supplemental-mapping",
+      "continent": "AS",
+      "name": "Taiwan, Province of China"
+    },
+    {
+      "alpha2": "TZ",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Tanzania, United Republic of"
+    },
+    {
+      "alpha2": "UA",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Ukraine"
+    },
+    {
+      "alpha2": "UG",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Uganda"
+    },
+    {
+      "alpha2": "UM",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "United States Minor Outlying Islands"
+    },
+    {
+      "alpha2": "US",
+      "classification_source": "un-m49-subregion-021",
+      "continent": "NA",
+      "name": "United States"
+    },
+    {
+      "alpha2": "UY",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Uruguay"
+    },
+    {
+      "alpha2": "UZ",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Uzbekistan"
+    },
+    {
+      "alpha2": "VA",
+      "classification_source": "un-m49-region-150",
+      "continent": "EU",
+      "name": "Holy See (Vatican City State)"
+    },
+    {
+      "alpha2": "VC",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Saint Vincent and the Grenadines"
+    },
+    {
+      "alpha2": "VE",
+      "classification_source": "un-m49-intermediate-region-005",
+      "continent": "SA",
+      "name": "Venezuela, Bolivarian Republic of"
+    },
+    {
+      "alpha2": "VG",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Virgin Islands, British"
+    },
+    {
+      "alpha2": "VI",
+      "classification_source": "un-m49-intermediate-region-029",
+      "continent": "NA",
+      "name": "Virgin Islands, U.S."
+    },
+    {
+      "alpha2": "VN",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Viet Nam"
+    },
+    {
+      "alpha2": "VU",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Vanuatu"
+    },
+    {
+      "alpha2": "WF",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Wallis and Futuna"
+    },
+    {
+      "alpha2": "WS",
+      "classification_source": "un-m49-region-009",
+      "continent": "OC",
+      "name": "Samoa"
+    },
+    {
+      "alpha2": "YE",
+      "classification_source": "un-m49-region-142",
+      "continent": "AS",
+      "name": "Yemen"
+    },
+    {
+      "alpha2": "YT",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Mayotte"
+    },
+    {
+      "alpha2": "ZA",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "South Africa"
+    },
+    {
+      "alpha2": "ZM",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Zambia"
+    },
+    {
+      "alpha2": "ZW",
+      "classification_source": "un-m49-region-002",
+      "continent": "AF",
+      "name": "Zimbabwe"
+    }
+  ],
+  "entry_count": 249,
+  "mapping_version": "1.0.0",
+  "schema_version": 1
+}

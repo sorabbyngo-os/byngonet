@@ -188,11 +188,18 @@ For `NA`, the mapping includes M49 Northern America, Central
 America and the Caribbean. M49 South America maps separately
 to `SA`.
 
-Each supported ISO 3166-1 alpha-2 country code must resolve to
-one canonical M49 country or area entry and exactly one
-Sorabbyngo continent marker. Ambiguous or unsupported entries
-must not be guessed; they require an explicit documented
-mapping decision before being supported.
+Each supported ISO 3166-1 alpha-2 country code must resolve
+to exactly one Sorabbyngo continent marker. Classification must
+use either a canonical M49 country or area entry with an
+applicable conversion rule, or an explicit documented
+Sorabbyngo override or supplemental mapping when M49 does not
+provide a usable classification or does not contain the code.
+
+The `AQ` Antarctica override and `TW` supplemental mapping are
+the explicitly documented exceptions in mapping version 1.0.0.
+Ambiguous or unsupported entries must not be guessed; they
+require an explicit documented mapping decision before being
+supported.
 
 The implementation must use a version-pinned snapshot of the
 M49 mapping data. The snapshot, retrieval date, source reference,

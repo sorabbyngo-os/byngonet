@@ -1,0 +1,64 @@
+{
+  "continent_counts": {
+    "AF": 60,
+    "AN": 1,
+    "AS": 51,
+    "EU": 51,
+    "NA": 41,
+    "OC": 29,
+    "SA": 16
+  },
+  "country_code_standard": "ISO 3166-1 alpha-2",
+  "manifest_schema_version": 1,
+  "mapping_file": "continent-mapping.json",
+  "mapping_sha256": "5aa2fd2167316447810a4d8cba587cbcc32ea8543c4fe1746211a0402131a13d",
+  "mapping_version": "1.0.0",
+  "overrides": [
+    {
+      "alpha2": "AQ",
+      "continent": "AN",
+      "m49_code": "010",
+      "reason": "UN M49 Antarctica record has no region or sub-region classification; explicit Sorabbyngo rule."
+    }
+  ],
+  "policy": {
+    "geography": "Classification is statistical/geographic metadata, not proof of physical location, sovereignty, identity, or authorization.",
+    "identity_effect": "A mapping update does not automatically rewrite existing NodeIds, rotate cryptographic keys, or transfer trust or permissions.",
+    "m49_updates": "Do not silently reclassify existing NodeIds when source data changes.",
+    "mapping_updates": "Version and review mapping changes explicitly."
+  },
+  "record_count": 249,
+  "sources": {
+    "iso_3166_1_reference": {
+      "local_reference_file": "iso_3166-1.json",
+      "package": "iso-codes-4.20.1-3.fc44.noarch",
+      "publisher": "ISO 3166-1 reference data via iso-codes project",
+      "purpose": "Coverage validation and country display names; not a runtime dependency.",
+      "record_count": 249,
+      "sha256": "f01b812b57fba9f31ff621bf33e7c7570a01964dbeb5be2167e94decf538c89f",
+      "retained_in_repository": false,
+      "verification_note": "The original ISO reference JSON is not bundled in the repository. Obtain the matching reference dataset and verify its SHA-256 checksum."
+    },
+    "un_m49": {
+      "checksum_scope": "Entire downloaded HTML page, including all language tables.",
+      "publisher": "United Nations Statistics Division",
+      "record_count": 248,
+      "release_identifier": null,
+      "release_note": "No explicit release identifier was recorded for this live page snapshot.",
+      "retrieved_utc": "2026-12-09T10:27:20Z",
+      "snapshot_file": "m49-overview.html",
+      "snapshot_sha256": "b9048114f6e7f2abda83bf03d4263c9d7cd1bd7230e3d0461025ee7839a7a1fb",
+      "source_url": "https://unstats.un.org/unsd/methodology/m49/overview/",
+      "table": "downloadTableEN",
+      "retained_in_repository": false,
+      "verification_note": "The original HTML snapshot is not bundled in the repository. Obtain the matching source snapshot and verify its SHA-256 checksum."
+    }
+  },
+  "supplemental_rules": [
+    {
+      "alpha2": "TW",
+      "continent": "AS",
+      "reason": "ISO code absent from the audited UN M49 table; explicit Sorabbyngo supplemental classification."
+    }
+  ]
+}
