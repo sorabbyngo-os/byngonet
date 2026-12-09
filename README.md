@@ -26,7 +26,9 @@ Byngonet is designed as a native Rust system composed of eight coordinated proce
 
 Byngonet owns:
 
-- Cryptographic device identity and device membership.
+- Geographically classified NodeIds and independent cryptographic
+  device identity.
+- Device membership and relationship security.
 - Explicit owner-approved device enrollment.
 - Privacy-preserving, opt-in device discovery.
 - Mutual authentication and secure session establishment.
@@ -63,9 +65,21 @@ These are coordinated processes, not merely eight names for modules inside one d
 
 ### 1. Device independence
 
-Every device maintains its own identity, security boundaries, configuration and resource ownership.
+Every device maintains its own NodeId, independently generated
+cryptographic identity, security boundaries, configuration and
+resource ownership.
 
-A connection does not make a remote device part of the local kernel or grant unrestricted access to its resources.
+NodeId uses a mandatory continent marker, an optional country
+marker and an independent random component. Its cryptographic
+keypair is not derived from regional information.
+
+A same-continent country-marker change preserves the random
+component and keypair. A continent change creates a new NodeId
+and requires signed transition verification and security-controlled
+relationship revalidation.
+
+A connection does not make a remote device part of the local
+kernel or grant unrestricted access to its resources.
 
 ### 2. Privacy by default
 
@@ -131,7 +145,10 @@ The legacy Python implementation and incomplete Rust prototypes are not the targ
 
 Byngonet follows default-deny authorization.
 
-- Device identity is independent of hostname, MAC address, IP address and hardware serial numbers.
+- NodeId is independent of hostname, MAC address, IP address and hardware serial numbers.
+- Cryptographic keys are independent of NodeId and regional classification.
+- Signed identity statements bind NodeId to the corresponding public key.
+- IP addresses are connection information, not public device identity or proof of location.
 - Private keys remain protected on their originating devices.
 - Enrollment requires explicit owner approval.
 - Discovery does not establish trust.

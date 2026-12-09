@@ -231,33 +231,41 @@ require dedicated specifications.
 
 ### 4.1 Persistent device identity
 
-Each device has a persistent cryptographic identity independent
-of its hostname, IP address, MAC address or display name.
+Each device has a persistent NodeId and an independently
+generated cryptographic identity.
 
-The internal device identifier is randomly generated and persistent.
-It must not be derived from publicly observable hardware or network
-properties.
+NodeId contains a mandatory uppercase continent marker, an
+optional uppercase ISO 3166-1 alpha-2 country marker and an
+independent 256-bit random component.
+
+The cryptographic keypair is not derived from NodeId, country,
+continent, timeline, hostname, IP address, MAC address or
+hardware identifiers.
+
+A same-continent country-marker change preserves the random
+component and cryptographic keypair. A continent change generates
+an entirely new NodeId and random component without automatically
+rotating the cryptographic keypair.
 
 The private identity key must remain protected by the device's
 identity and key-storage facilities. Hardware-backed protection
 should be used where available.
 
-The persistent identity names the device within the Byngonet
-identity system. An identifier alone does not prove possession
-of the corresponding private key.
+### 4.2 NodeId verification
 
-### 4.2 Node IDs
+NodeId is an internal identity reference, not an authentication
+credential or proof of physical location.
 
-A persistent Node ID may serve as an internal identity reference.
+A signed identity statement binds the current NodeId to the
+device's public key. Authenticated identity procedures verify
+that statement and proof of private-key possession.
 
-A Node ID must not be treated as an authentication credential
-or sufficient proof of device identity.
+A claimed NodeId received during discovery remains untrusted
+until those procedures complete.
 
-It must not be unnecessarily exposed through public discovery
-announcements or remote rendezvous records.
-
-A claimed Node ID received during discovery is untrusted until
-the appropriate authenticated identity procedures verify it.
+Permanent NodeIds and long-term public keys must not be
+unnecessarily exposed through public discovery announcements
+or remote rendezvous records.
 
 ### 4.3 Temporary discovery references
 

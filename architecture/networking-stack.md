@@ -539,8 +539,17 @@ protection require explicit protocol definitions.
 
 A discovery reference is not proof of device identity.
 
-Device identity must remain independent of hostname,
-MAC address, IP address, serial number and machine ID.
+The persistent NodeId is an internal, geographically classified
+identifier containing a mandatory continent marker, optional
+country marker and independent random component. It must not be
+continuously exposed through public discovery.
+
+The cryptographic keypair is independent of NodeId. The security
+subsystem verifies the signed binding between the current NodeId
+and public key.
+
+Device identity must remain independent of hostname, MAC address,
+IP address, serial number and machine ID.
 ### 8.5 Untrusted discovery results
 Discovery responses and discovered endpoints are
 untrusted input.
@@ -660,11 +669,27 @@ Durable offline delivery and synchronization are handled
 by their designated Byngonet components.
 ## 10. Security and Ownership Boundaries
 ### 10.1 Device identity
-Device identity is independent of network addressing
-and hardware identifiers.
+NodeId is the persistent, geographically classified internal
+device identifier. It has a mandatory uppercase continent marker,
+an optional uppercase ISO country marker and an independent
+256-bit random component.
 
-An IP address, MAC address, hostname, discovery
-reference or rendezvous record is not proof of identity.
+The cryptographic keypair is independently generated and
+persisted. It is not derived from NodeId or regional information.
+
+The security subsystem verifies the signed identity statement
+binding the current NodeId to the public key and verifies proof
+of private-key possession.
+
+Same-continent country-marker changes preserve the random
+component and cryptographic keypair. Continent changes generate
+a new NodeId and signed transition, followed by security-controlled
+membership and relationship revalidation.
+
+An IP address, MAC address, hostname, discovery reference or
+rendezvous record is not proof of identity. IP addresses are
+connection information and must not be publicly advertised as
+permanent device identity.
 
 Identity verification belongs to the security subsystem.
 ### 10.2 Pairing and enrollment

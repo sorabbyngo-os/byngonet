@@ -172,24 +172,37 @@ and protected during recovery.
 
 ### 3.1 Persistent device identity
 
-Each device must have a randomly generated persistent 256-bit
-internal device identifier.
+Each device has a persistent, geographically classified NodeId.
 
-The identifier must be independent of:
+The NodeId contains:
+- A mandatory uppercase two-letter continent marker.
+- An optional uppercase ISO 3166-1 alpha-2 country marker.
+- An independent 256-bit cryptographically random component.
 
-- Hostname.
-- IP address.
-- MAC address.
-- Hardware serial number.
-- Operating-system machine ID.
-- User-facing device name.
+The continent marker is the primary regional classification.
+The country marker may be omitted or changed through authorized
+configuration. The continent is determined using the canonical
+country-to-continent mapping.
 
-The internal identifier names the device within the Byngonet
-identity system. It is not a secret and is not sufficient proof of
-identity.
+A country change within the same continent changes only the
+country marker. The random component remains unchanged.
 
-Identity generation must use an operating-system-approved
+A continent change requires an entirely new NodeId and a newly
+generated random component.
+
+Timeline information is not part of NodeId and does not determine
+identity continuity.
+
+The random component must use an operating-system-approved
 cryptographically secure random source.
+
+NodeId is an internal identity reference. It is not secret and
+does not independently prove cryptographic identity, physical
+location, membership or authorization.
+
+NodeId must remain independent of hostname, IP address, MAC
+address, hardware serial number, operating-system machine ID and
+user-facing device name.
 
 ### 3.2 Cryptographic keys
 
@@ -231,12 +244,23 @@ authentication credential.
 
 ### 3.4 Proof of identity
 
-A claimed device identifier, display name, network address or
-public key alone does not prove identity.
+A claimed NodeId, display name, network address or public key
+alone does not prove device identity.
 
-Authentication must establish possession of the relevant private
-key and validate the associated identity, membership and
-relationship state.
+The device must provide a verifiable signed identity statement
+binding its current NodeId to its public key and the applicable
+identity-statement format version and context.
+
+Authentication must verify the identity statement and establish
+proof of possession of the corresponding private key.
+
+A regional marker is not proof of physical location. Installation
+country selection may provide installation-time regional context,
+but it must not independently grant ongoing authentication,
+membership or authorization.
+
+Authentication must also validate the associated membership,
+revocation and relationship state.
 
 ## 4. Owner Authority
 

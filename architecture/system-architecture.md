@@ -335,21 +335,35 @@ and applicable device-wide security decisions.
 A device identity must not automatically confer Owner Authority.
 
 The device identity design requires:
-- A random, persistent internal device identifier.
-- Cryptographic keys independent of the identifier.
+- A persistent NodeId with a mandatory uppercase continent
+  marker, optional uppercase ISO country marker and independent
+  256-bit random component.
+- A cryptographic keypair generated independently of NodeId and
+  regional classification.
+- A signed identity statement binding the current NodeId to the
+  public key.
 - Public-facing rotating pseudonyms where exposure is necessary.
 - Protected private-key storage.
-- Key lifecycle and rotation procedures.
-- Identity verification and revocation.
+- Key lifecycle, rotation and identity-transition procedures.
+- Identity verification, membership validation and revocation.
 - Recovery procedures that do not reuse compromised private keys.
 
-Identity must not be derived from hostname, MAC address, machine
-identifier, hardware serial number or other predictable device
-attributes.
+A same-continent country-marker change preserves the NodeId random
+component and cryptographic keypair. A continent change generates
+an entirely new NodeId and random component, but does not by
+itself rotate the cryptographic keypair. The transition must be
+signed and existing relationships must be revalidated by
+`byngonet-security`.
 
-A public identifier or display name is not proof of identity.
-Possession of the corresponding private key proves cryptographic
-identity during authentication.
+Timeline is not part of NodeId.
+
+Identity must not be derived from hostname, MAC address, machine
+identifier, hardware serial number, IP address or other predictable
+device attributes.
+
+A NodeId, regional marker or display name is not proof of
+cryptographic identity. Authentication verifies the signed
+NodeId/public-key binding and proof of private-key possession.
 
 Owner Authority must be protected independently from ordinary
 device identity keys.
@@ -954,8 +968,22 @@ Each user has isolated:
 
 ### 7.2 System-wide identity
 
-The persistent cryptographic device identity is system-wide and
-represents the device itself.
+The device's NodeId and cryptographic identity are system-wide
+and represent the device itself.
+
+NodeId is the device's geographically classified internal
+identifier. Its continent marker is mandatory, its country marker
+is optional, and its random component is independent of the
+cryptographic keypair.
+
+The cryptographic identity is independently generated and
+persisted. A signed identity statement binds the current NodeId
+to the public key.
+
+Same-continent country-marker changes preserve the random
+component and cryptographic keypair. Continent changes replace
+the entire NodeId and require a signed identity transition and
+security-controlled relationship revalidation.
 
 Identity and system-service state remain under controlled
 system-service ownership.

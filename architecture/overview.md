@@ -306,22 +306,36 @@ must follow their defined owner and system-policy boundaries.
 
 ## 5. Device Identity and Pairing
 
-Every device has a persistent cryptographic identity independent of
-hostname, IP address, MAC address, machine identifier, hardware serial
-number or display name.
+Every device has a persistent, geographically classified NodeId
+and an independently generated cryptographic identity.
 
-The internal device identifier is randomly generated and persistent.
-It is not derived from publicly observable hardware or network
-attributes.
+NodeId contains a mandatory uppercase two-letter continent marker
+(`AF`, `AS`, `EU`, `NA`, `SA`, `OC` or `AN`), an optional uppercase
+ISO 3166-1 alpha-2 country marker, and an independent 256-bit
+cryptographically random component.
 
-Cryptographic keys are generated using secure randomness and protected
-using appropriate operating-system facilities or hardware-backed
-facilities where available.
+The country marker may be omitted or changed through authorized
+configuration. A same-continent country change preserves the
+random component and cryptographic keypair. A continent change
+generates an entirely new NodeId and random component, without
+automatically rotating the cryptographic keypair.
 
-A device identity identifies a device. Possession of the corresponding
-private key proves control of that identity. Membership credentials
-establish an approved device relationship. Capabilities authorize
-specific operations.
+Timeline is not part of NodeId.
+
+NodeId is independent of hostname, IP address, MAC address,
+machine identifier, hardware serial number and display name.
+
+Cryptographic keys are generated independently using secure
+randomness and protected using appropriate operating-system
+facilities or hardware-backed facilities where available. A
+signed identity statement binds the current NodeId to the
+corresponding public key.
+
+A NodeId alone does not prove cryptographic identity. Possession
+of the corresponding private key proves control of the bound
+cryptographic identity. Membership credentials establish an
+approved device relationship. Capabilities authorize specific
+operations.
 
 These concepts must remain separate.
 
