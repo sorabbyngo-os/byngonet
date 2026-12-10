@@ -29,6 +29,10 @@ does not grant access to remote resources.
 Defines opt-in discovery and connection rendezvous for nearby and
 remote devices.
 
+The detailed discovery design is maintained in
+[`discovery.md`](discovery.md). It defines the provider-independent
+discovery model and the planned mDNS first adapter.
+
 Discovery and advertising are disabled by default. Temporary or
 rotating identifiers are used where appropriate. Discovery results
 are untrusted until authenticated through the appropriate identity
