@@ -5,8 +5,7 @@
 pub mod dsoftbus;
 
 pub use dsoftbus::{
-    AuthenticatedPeer, DeviceIdentity, HandshakeError, HandshakeFinish, HandshakeHello,
-    HandshakeResponse, IdentityError, InitiatorHandshake, NodeId, ParseNodeIdError,
-    ResponderHandshake, SecureSession, SessionError, SessionHandshake, SessionMessage,
-    SessionOffer, default_identity_path, derive_node_id,
+    AuthenticatedPeer, HandshakeError, HandshakeFinish, HandshakeHello, HandshakeResponse,
+    IdentityStatement, InitiatorHandshake, NodeId, PersistentIdentity, ResponderHandshake,
+    SecureSession, SessionError, SessionHandshake, SessionMessage, SessionOffer,
 };

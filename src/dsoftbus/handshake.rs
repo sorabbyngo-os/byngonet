@@ -1,39 +1,50 @@
-//! Mutual Ed25519 device authentication.
+//! Mutual authentication using signed Byngonet identity statements.
 //!
-//! This module authenticates two peers. It does not encrypt application
-//! traffic or establish transport session keys.
+//! Protocol v2 authenticates the complete persistent identity statement.
+//! It does not derive NodeIds from signing public keys.
 
-use ed25519_dalek::Signature;
-use sha2::{Digest, Sha256};
+use byngonet_security::{
+    IdentityStatement, NodeId, PersistentIdentity,
+    protocol_auth::{
+        ProtocolAuthError, sign_handshake_finish, sign_handshake_response, verify_handshake_finish,
+        verify_handshake_response,
+    },
+};
 use std::fmt;
 
-use super::device_identity::{DeviceIdentity, IdentityError};
-use super::identity::NodeId;
-
-const PROTOCOL_VERSION: u16 = 1;
-const TRANSCRIPT_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-HANDSHAKE-V1\0";
-const RESPONDER_DOMAIN: &[u8] = b"RESPONDER\0";
-const INITIATOR_DOMAIN: &[u8] = b"INITIATOR\0";
+const PROTOCOL_VERSION: u16 = 2;
 
 #[derive(Debug)]
 pub enum HandshakeError {
     Random(getrandom::Error),
-    Identity(IdentityError),
     UnsupportedVersion,
     IdentityMismatch,
     LocalIdentityChanged,
     InvalidSignature,
+    ProtocolAuth(ProtocolAuthError),
 }
 
 impl fmt::Display for HandshakeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Random(error) => write!(f, "secure nonce generation failed: {error}"),
-            Self::Identity(error) => write!(f, "identity error: {error}"),
-            Self::UnsupportedVersion => write!(f, "unsupported handshake version"),
-            Self::IdentityMismatch => write!(f, "NodeId does not match public key"),
-            Self::LocalIdentityChanged => write!(f, "local identity changed during handshake"),
-            Self::InvalidSignature => write!(f, "handshake signature verification failed"),
+            Self::Random(error) => {
+                write!(f, "secure nonce generation failed: {error}")
+            }
+            Self::UnsupportedVersion => {
+                write!(f, "unsupported handshake version")
+            }
+            Self::IdentityMismatch => {
+                write!(f, "identity statement is invalid or inconsistent")
+            }
+            Self::LocalIdentityChanged => {
+                write!(f, "local identity changed during handshake")
+            }
+            Self::InvalidSignature => {
+                write!(f, "handshake signature verification failed")
+            }
+            Self::ProtocolAuth(error) => {
+                write!(f, "protocol authentication failed: {error:?}")
+            }
         }
     }
 }
@@ -46,18 +57,23 @@ impl From<getrandom::Error> for HandshakeError {
     }
 }
 
-impl From<IdentityError> for HandshakeError {
-    fn from(error: IdentityError) -> Self {
-        Self::Identity(error)
+impl From<ProtocolAuthError> for HandshakeError {
+    fn from(error: ProtocolAuthError) -> Self {
+        match error {
+            ProtocolAuthError::InvalidSignature => Self::InvalidSignature,
+            other => Self::ProtocolAuth(other),
+        }
     }
 }
 
-/// Initial message sent by the authenticating device.
+/// Initial message sent by the initiating device.
+///
+/// The identity statement must be serialized using its canonical
+/// `to_bytes()` representation when carried over a network.
 #[derive(Clone, Debug)]
 pub struct HandshakeHello {
     pub version: u16,
-    pub node_id: NodeId,
-    pub public_key: [u8; 32],
+    pub identity: IdentityStatement,
     pub nonce: [u8; 32],
 }
 
@@ -65,8 +81,7 @@ pub struct HandshakeHello {
 #[derive(Clone, Debug)]
 pub struct HandshakeResponse {
     pub version: u16,
-    pub node_id: NodeId,
-    pub public_key: [u8; 32],
+    pub identity: IdentityStatement,
     pub nonce: [u8; 32],
     pub signature: [u8; 64],
 }
@@ -77,22 +92,26 @@ pub struct HandshakeFinish {
     pub signature: [u8; 64],
 }
 
-/// An authenticated remote device.
+/// A remote identity authenticated through the v2 handshake.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct AuthenticatedPeer {
-    node_id: NodeId,
-    public_key: [u8; 32],
+    identity: IdentityStatement,
 }
 
 impl AuthenticatedPeer {
-    /// Return the authenticated peer's canonical node identifier.
-    pub fn node_id(&self) -> NodeId {
-        self.node_id
+    /// Return the authenticated peer's NodeId.
+    pub fn node_id(&self) -> &NodeId {
+        self.identity.node_id()
     }
 
     /// Return the authenticated peer's Ed25519 public key.
     pub fn public_key(&self) -> &[u8; 32] {
-        &self.public_key
+        self.identity.public_key()
+    }
+
+    /// Return the complete authenticated identity statement.
+    pub fn statement(&self) -> &IdentityStatement {
+        &self.identity
     }
 }
 
@@ -107,59 +126,15 @@ pub struct ResponderHandshake {
     response: HandshakeResponse,
 }
 
-/// Derive the canonical NodeId from an Ed25519 public key.
-pub fn derive_node_id(public_key: &[u8; 32]) -> NodeId {
-    let digest = Sha256::digest(public_key);
-    let mut bytes = [0u8; 32];
-    bytes.copy_from_slice(&digest);
-    NodeId::from_bytes(bytes)
-}
-
-fn transcript(hello: &HandshakeHello, response: &HandshakeResponse) -> Vec<u8> {
-    let mut output = Vec::with_capacity(256);
-
-    output.extend_from_slice(TRANSCRIPT_DOMAIN);
-    output.extend_from_slice(&hello.version.to_be_bytes());
-
-    output.extend_from_slice(hello.node_id.as_bytes());
-    output.extend_from_slice(&hello.public_key);
-    output.extend_from_slice(&hello.nonce);
-
-    output.extend_from_slice(response.node_id.as_bytes());
-    output.extend_from_slice(&response.public_key);
-    output.extend_from_slice(&response.nonce);
-
-    output
-}
-
-fn signed_message(domain: &[u8], transcript: &[u8]) -> Vec<u8> {
-    let mut output = Vec::with_capacity(domain.len() + transcript.len());
-    output.extend_from_slice(domain);
-    output.extend_from_slice(transcript);
-    output
-}
-
-fn verify(
-    public_key: &[u8; 32],
-    message: &[u8],
-    signature: &[u8; 64],
-) -> Result<(), HandshakeError> {
-    let signature = Signature::from_bytes(signature);
-
-    DeviceIdentity::verify(public_key, message, &signature)
-        .map_err(|_| HandshakeError::InvalidSignature)
-}
-
 impl InitiatorHandshake {
-    /// Begin a handshake and produce the initial message.
-    pub fn start(identity: &DeviceIdentity) -> Result<(Self, HandshakeHello), HandshakeError> {
+    /// Begin a v2 handshake and produce the initial message.
+    pub fn start(identity: &PersistentIdentity) -> Result<(Self, HandshakeHello), HandshakeError> {
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce)?;
 
         let hello = HandshakeHello {
             version: PROTOCOL_VERSION,
-            node_id: identity.node_id(),
-            public_key: identity.public_key(),
+            identity: identity.statement().clone(),
             nonce,
         };
 
@@ -177,12 +152,10 @@ impl InitiatorHandshake {
     /// authenticates the initiator after receiving the returned finish.
     pub fn complete(
         self,
-        identity: &DeviceIdentity,
+        identity: &PersistentIdentity,
         response: HandshakeResponse,
     ) -> Result<(HandshakeFinish, AuthenticatedPeer), HandshakeError> {
-        if identity.node_id() != self.hello.node_id
-            || identity.public_key() != self.hello.public_key
-        {
+        if identity.statement() != &self.hello.identity {
             return Err(HandshakeError::LocalIdentityChanged);
         }
 
@@ -190,58 +163,67 @@ impl InitiatorHandshake {
             return Err(HandshakeError::UnsupportedVersion);
         }
 
-        if derive_node_id(&response.public_key) != response.node_id {
-            return Err(HandshakeError::IdentityMismatch);
-        }
+        verify_handshake_response(
+            &self.hello.identity,
+            &response.identity,
+            PROTOCOL_VERSION,
+            &self.hello.nonce,
+            &response.nonce,
+            &response.signature,
+        )?;
 
-        let transcript = transcript(&self.hello, &response);
-        let message = signed_message(RESPONDER_DOMAIN, &transcript);
-
-        verify(&response.public_key, &message, &response.signature)?;
-
-        let finish_message = signed_message(INITIATOR_DOMAIN, &transcript);
-        let finish = HandshakeFinish {
-            signature: identity.sign(&finish_message).to_bytes(),
-        };
+        let signature = sign_handshake_finish(
+            identity.statement(),
+            identity.key_pair(),
+            &response.identity,
+            PROTOCOL_VERSION,
+            &self.hello.nonce,
+            &response.nonce,
+        )?;
 
         let peer = AuthenticatedPeer {
-            node_id: response.node_id,
-            public_key: response.public_key,
+            identity: response.identity,
         };
 
-        Ok((finish, peer))
+        Ok((HandshakeFinish { signature }, peer))
     }
 }
 
 impl ResponderHandshake {
-    /// Validate an initial message and produce a signed challenge response.
+    /// Validate an initial identity statement and produce a signed response.
     pub fn accept(
-        identity: &DeviceIdentity,
+        identity: &PersistentIdentity,
         hello: HandshakeHello,
     ) -> Result<(Self, HandshakeResponse), HandshakeError> {
         if hello.version != PROTOCOL_VERSION {
             return Err(HandshakeError::UnsupportedVersion);
         }
 
-        if derive_node_id(&hello.public_key) != hello.node_id {
-            return Err(HandshakeError::IdentityMismatch);
-        }
+        // A statement is not trusted merely because it was decoded.
+        // Verify its signature before using it in the challenge.
+        hello
+            .identity
+            .verify()
+            .map_err(|_| HandshakeError::IdentityMismatch)?;
 
         let mut nonce = [0u8; 32];
         getrandom::fill(&mut nonce)?;
 
         let mut response = HandshakeResponse {
             version: PROTOCOL_VERSION,
-            node_id: identity.node_id(),
-            public_key: identity.public_key(),
+            identity: identity.statement().clone(),
             nonce,
             signature: [0u8; 64],
         };
 
-        let transcript = transcript(&hello, &response);
-        let message = signed_message(RESPONDER_DOMAIN, &transcript);
-
-        response.signature = identity.sign(&message).to_bytes();
+        response.signature = sign_handshake_response(
+            &response.identity,
+            identity.key_pair(),
+            &hello.identity,
+            PROTOCOL_VERSION,
+            &hello.nonce,
+            &response.nonce,
+        )?;
 
         Ok((
             Self {
@@ -254,14 +236,17 @@ impl ResponderHandshake {
 
     /// Verify the initiator's final proof and authenticate that peer.
     pub fn complete(self, finish: HandshakeFinish) -> Result<AuthenticatedPeer, HandshakeError> {
-        let transcript = transcript(&self.hello, &self.response);
-        let message = signed_message(INITIATOR_DOMAIN, &transcript);
-
-        verify(&self.hello.public_key, &message, &finish.signature)?;
+        verify_handshake_finish(
+            &self.hello.identity,
+            &self.response.identity,
+            PROTOCOL_VERSION,
+            &self.hello.nonce,
+            &self.response.nonce,
+            &finish.signature,
+        )?;
 
         Ok(AuthenticatedPeer {
-            node_id: self.hello.node_id,
-            public_key: self.hello.public_key,
+            identity: self.hello.identity,
         })
     }
 }
@@ -269,12 +254,17 @@ impl ResponderHandshake {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use byngonet_security::{Continent, CountryCode, CountryMapping};
 
-    fn identities() -> (DeviceIdentity, DeviceIdentity) {
-        (
-            DeviceIdentity::generate().unwrap(),
-            DeviceIdentity::generate().unwrap(),
-        )
+    fn identity(seed_time: u64) -> PersistentIdentity {
+        let mapping = CountryMapping::embedded().unwrap();
+        let country = CountryCode::parse("DE").unwrap();
+
+        PersistentIdentity::generate(Continent::Europe, Some(country), &mapping, seed_time).unwrap()
+    }
+
+    fn identities() -> (PersistentIdentity, PersistentIdentity) {
+        (identity(1_800_000_000_000), identity(1_800_000_000_001))
     }
 
     #[test]
@@ -289,19 +279,25 @@ mod tests {
 
         let authenticated_alice = bob_state.complete(finish).unwrap();
 
-        assert_eq!(authenticated_bob.node_id, bob.node_id());
-        assert_eq!(authenticated_bob.public_key, bob.public_key());
+        assert_eq!(authenticated_bob.node_id(), bob.node_id());
+        assert_eq!(authenticated_bob.statement(), bob.statement());
 
-        assert_eq!(authenticated_alice.node_id, alice.node_id());
-        assert_eq!(authenticated_alice.public_key, alice.public_key());
+        assert_eq!(authenticated_alice.node_id(), alice.node_id());
+        assert_eq!(authenticated_alice.statement(), alice.statement());
     }
 
     #[test]
-    fn rejects_tampered_hello_identity() {
+    fn rejects_invalid_hello_identity_statement() {
         let (alice, bob) = identities();
 
+        let mapping = CountryMapping::embedded().unwrap();
         let (_, mut hello) = InitiatorHandshake::start(&alice).unwrap();
-        hello.node_id = bob.node_id();
+
+        let mut encoded = hello.identity.to_bytes();
+        let last = encoded.len() - 1;
+        encoded[last] ^= 1;
+
+        hello.identity = IdentityStatement::from_bytes(&encoded, &mapping).unwrap();
 
         assert!(matches!(
             ResponderHandshake::accept(&bob, hello),
@@ -327,35 +323,70 @@ mod tests {
     #[test]
     fn rejects_wrong_initiator_final_signature() {
         let (alice, bob) = identities();
+        let wrong_identity = identity(1_800_000_000_002);
 
         let (_, hello) = InitiatorHandshake::start(&alice).unwrap();
-        let (bob_state, _) = ResponderHandshake::accept(&bob, hello).unwrap();
+        let (bob_state, response) = ResponderHandshake::accept(&bob, hello.clone()).unwrap();
 
-        let wrong_identity = DeviceIdentity::generate().unwrap();
-        let (_, wrong_hello) = InitiatorHandshake::start(&wrong_identity).unwrap();
-
-        let fake_finish = HandshakeFinish {
-            signature: wrong_identity.sign(&wrong_hello.nonce).to_bytes(),
-        };
+        let wrong_signature = sign_handshake_finish(
+            wrong_identity.statement(),
+            wrong_identity.key_pair(),
+            &response.identity,
+            PROTOCOL_VERSION,
+            &hello.nonce,
+            &response.nonce,
+        )
+        .unwrap();
 
         assert!(matches!(
-            bob_state.complete(fake_finish),
+            bob_state.complete(HandshakeFinish {
+                signature: wrong_signature,
+            }),
             Err(HandshakeError::InvalidSignature)
         ));
     }
 
     #[test]
-    fn rejects_tampered_responder_identity() {
+    fn rejects_response_identity_substitution() {
         let (alice, bob) = identities();
 
         let (state, hello) = InitiatorHandshake::start(&alice).unwrap();
         let (_, mut response) = ResponderHandshake::accept(&bob, hello).unwrap();
 
-        response.node_id = alice.node_id();
+        response.identity = alice.statement().clone();
 
         assert!(matches!(
             state.complete(&alice, response),
-            Err(HandshakeError::IdentityMismatch)
+            Err(HandshakeError::InvalidSignature)
+        ));
+    }
+
+    #[test]
+    fn rejects_unsupported_protocol_version() {
+        let (alice, bob) = identities();
+
+        let (_, mut hello) = InitiatorHandshake::start(&alice).unwrap();
+        hello.version = 1;
+
+        assert!(matches!(
+            ResponderHandshake::accept(&bob, hello),
+            Err(HandshakeError::UnsupportedVersion)
+        ));
+    }
+
+    #[test]
+    fn rejects_local_identity_change_during_handshake() {
+        let (alice, bob) = identities();
+        let replacement = identity(1_800_000_000_003);
+
+        let (state, _) = InitiatorHandshake::start(&alice).unwrap();
+
+        let (_, hello) = InitiatorHandshake::start(&bob).unwrap();
+        let (_, response) = ResponderHandshake::accept(&bob, hello).unwrap();
+
+        assert!(matches!(
+            state.complete(&replacement, response),
+            Err(HandshakeError::LocalIdentityChanged)
         ));
     }
 }

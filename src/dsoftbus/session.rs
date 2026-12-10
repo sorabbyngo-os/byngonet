@@ -1,11 +1,17 @@
 //! Authenticated ephemeral key exchange and encrypted device sessions.
 //!
-//! Each device signs its ephemeral X25519 key offer with its Ed25519
-//! identity. Both peers independently derive the same session keys.
+//! Session v2 binds ephemeral X25519 offers to complete authenticated
+//! identity statements. Both peers independently derive matching keys.
 //!
-//! This module provides an encrypted-message primitive, not a complete
-//! network transport or a replacement for transport-level framing.
+//! This module provides encrypted messages, not a complete network
+//! transport or a replacement for transport-level framing.
 
+use byngonet_security::{
+    IdentityStatement, NodeId, PersistentIdentity,
+    protocol_auth::{
+        ProtocolAuthError, SessionOfferContext, sign_session_offer, verify_session_offer,
+    },
+};
 use chacha20poly1305::{
     ChaCha20Poly1305, Nonce,
     aead::{Aead, KeyInit, Payload},
@@ -14,23 +20,17 @@ use hkdf::Hkdf;
 use sha2::{Digest, Sha256};
 use std::fmt;
 use x25519_dalek::{PublicKey, StaticSecret};
-use zeroize::Zeroize;
+use zeroize::{Zeroize, Zeroizing};
 
-use super::{
-    device_identity::DeviceIdentity,
-    handshake::{AuthenticatedPeer, derive_node_id},
-    identity::NodeId,
-};
+use super::handshake::AuthenticatedPeer;
 
-const SESSION_VERSION: u16 = 1;
-const OFFER_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-SESSION-OFFER-V1\0";
-const KDF_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-SESSION-KEYS-V1\0";
-const AAD_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-SESSION-MESSAGE-V1\0";
+const SESSION_VERSION: u16 = 2;
+const KDF_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-SESSION-KEYS-V2\0";
+const AAD_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-SESSION-MESSAGE-V2\0";
 
 #[derive(Debug)]
 pub enum SessionError {
     Random(getrandom::Error),
-    Identity(super::device_identity::IdentityError),
     IdentityMismatch,
     InvalidSignature,
     InvalidKeyExchange,
@@ -38,20 +38,39 @@ pub enum SessionError {
     AuthenticationFailed,
     ReplayOrOutOfOrder,
     SequenceExhausted,
+    ProtocolAuth(ProtocolAuthError),
 }
 
 impl fmt::Display for SessionError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Random(e) => write!(f, "secure random generation failed: {e}"),
-            Self::Identity(e) => write!(f, "identity error: {e}"),
-            Self::IdentityMismatch => write!(f, "session identity mismatch"),
-            Self::InvalidSignature => write!(f, "session offer signature is invalid"),
-            Self::InvalidKeyExchange => write!(f, "invalid ephemeral key exchange"),
-            Self::KeyDerivation => write!(f, "session key derivation failed"),
-            Self::AuthenticationFailed => write!(f, "message authentication failed"),
-            Self::ReplayOrOutOfOrder => write!(f, "replayed or out-of-order message"),
-            Self::SequenceExhausted => write!(f, "session sequence number exhausted"),
+            Self::Random(error) => {
+                write!(f, "secure random generation failed: {error}")
+            }
+            Self::IdentityMismatch => {
+                write!(f, "session identity mismatch")
+            }
+            Self::InvalidSignature => {
+                write!(f, "session offer signature is invalid")
+            }
+            Self::InvalidKeyExchange => {
+                write!(f, "invalid ephemeral key exchange")
+            }
+            Self::KeyDerivation => {
+                write!(f, "session key derivation failed")
+            }
+            Self::AuthenticationFailed => {
+                write!(f, "message authentication failed")
+            }
+            Self::ReplayOrOutOfOrder => {
+                write!(f, "replayed or out-of-order message")
+            }
+            Self::SequenceExhausted => {
+                write!(f, "session sequence number exhausted")
+            }
+            Self::ProtocolAuth(error) => {
+                write!(f, "protocol authentication failed: {error:?}")
+            }
         }
     }
 }
@@ -59,18 +78,21 @@ impl fmt::Display for SessionError {
 impl std::error::Error for SessionError {}
 
 impl From<getrandom::Error> for SessionError {
-    fn from(e: getrandom::Error) -> Self {
-        Self::Random(e)
+    fn from(error: getrandom::Error) -> Self {
+        Self::Random(error)
     }
 }
 
-impl From<super::device_identity::IdentityError> for SessionError {
-    fn from(e: super::device_identity::IdentityError) -> Self {
-        Self::Identity(e)
+impl From<ProtocolAuthError> for SessionError {
+    fn from(error: ProtocolAuthError) -> Self {
+        match error {
+            ProtocolAuthError::InvalidSignature => Self::InvalidSignature,
+            other => Self::ProtocolAuth(other),
+        }
     }
 }
 
-/// Signed ephemeral key offer sent to the authenticated peer.
+/// Signed ephemeral key offer sent to an authenticated peer.
 #[derive(Clone, Debug)]
 pub struct SessionOffer {
     pub version: u16,
@@ -85,6 +107,8 @@ pub struct SessionOffer {
 pub struct SessionHandshake {
     local_id: NodeId,
     peer_id: NodeId,
+    local_statement: IdentityStatement,
+    peer_statement: IdentityStatement,
     ephemeral_secret: StaticSecret,
     local_offer: SessionOffer,
 }
@@ -107,35 +131,34 @@ pub struct SecureSession {
     receive_sequence: u64,
 }
 
-impl SessionOffer {
-    fn signing_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::with_capacity(160);
-        bytes.extend_from_slice(OFFER_DOMAIN);
-        bytes.extend_from_slice(&self.version.to_be_bytes());
-        bytes.extend_from_slice(self.node_id.as_bytes());
-        bytes.extend_from_slice(self.peer_id.as_bytes());
-        bytes.extend_from_slice(&self.ephemeral_public_key);
-        bytes.extend_from_slice(&self.nonce);
-        bytes
-    }
-}
-
 impl SessionHandshake {
     /// Create a signed ephemeral key offer for an authenticated peer.
     pub fn start(
-        identity: &DeviceIdentity,
+        identity: &PersistentIdentity,
         peer: &AuthenticatedPeer,
     ) -> Result<(Self, SessionOffer), SessionError> {
-        if identity.node_id() == peer.node_id()
-            || derive_node_id(peer.public_key()) != peer.node_id()
-        {
+        let local_id = *identity.node_id();
+        let peer_id = *peer.node_id();
+
+        if local_id == peer_id {
             return Err(SessionError::IdentityMismatch);
         }
 
-        let mut secret_bytes = [0u8; 32];
-        getrandom::fill(&mut secret_bytes)?;
+        identity
+            .statement()
+            .verify()
+            .map_err(|_| SessionError::IdentityMismatch)?;
 
-        let ephemeral_secret = StaticSecret::from(secret_bytes);
+        peer.statement()
+            .verify()
+            .map_err(|_| SessionError::IdentityMismatch)?;
+
+        let mut secret_bytes = Zeroizing::new([0u8; 32]);
+        getrandom::fill(&mut *secret_bytes)?;
+
+        // StaticSecret owns its own secret material. The temporary source
+        // buffer is zeroized when this scope exits.
+        let ephemeral_secret = StaticSecret::from(*secret_bytes);
         secret_bytes.zeroize();
 
         let ephemeral_public_key = PublicKey::from(&ephemeral_secret).to_bytes();
@@ -145,18 +168,30 @@ impl SessionHandshake {
 
         let mut offer = SessionOffer {
             version: SESSION_VERSION,
-            node_id: identity.node_id(),
-            peer_id: peer.node_id(),
+            node_id: local_id,
+            peer_id,
             ephemeral_public_key,
             nonce,
             signature: [0u8; 64],
         };
 
-        offer.signature = identity.sign(&offer.signing_bytes()).to_bytes();
+        let offer_context = SessionOfferContext {
+            sender: identity.statement(),
+            peer: peer.statement(),
+            protocol_version: SESSION_VERSION,
+            sender_node_id: &local_id,
+            peer_node_id: &peer_id,
+            ephemeral_public_key: &offer.ephemeral_public_key,
+            nonce: &offer.nonce,
+        };
+
+        offer.signature = sign_session_offer(&offer_context, identity.key_pair())?;
 
         let state = Self {
-            local_id: identity.node_id(),
-            peer_id: peer.node_id(),
+            local_id,
+            peer_id,
+            local_statement: identity.statement().clone(),
+            peer_statement: peer.statement().clone(),
             ephemeral_secret,
             local_offer: offer.clone(),
         };
@@ -166,64 +201,76 @@ impl SessionHandshake {
 
     /// Verify the peer's signed offer and establish an encrypted session.
     ///
-    /// Both peers must independently call start() and complete() using
-    /// the same pair of offers.
+    /// Both peers independently call start() and complete() using the
+    /// same pair of offers and the same authenticated identities.
     pub fn complete(
         self,
-        identity: &DeviceIdentity,
+        identity: &PersistentIdentity,
         peer: &AuthenticatedPeer,
         remote_offer: &SessionOffer,
     ) -> Result<SecureSession, SessionError> {
-        if identity.node_id() != self.local_id
-            || identity.node_id() != self.local_offer.node_id
-            || peer.node_id() != self.peer_id
-            || derive_node_id(peer.public_key()) != peer.node_id()
+        if identity.node_id() != &self.local_id
+            || peer.node_id() != &self.peer_id
+            || identity.statement() != &self.local_statement
+            || peer.statement() != &self.peer_statement
+            || self.local_offer.node_id != self.local_id
+            || self.local_offer.peer_id != self.peer_id
         {
             return Err(SessionError::IdentityMismatch);
         }
 
         if remote_offer.version != SESSION_VERSION
-            || remote_offer.node_id != peer.node_id()
-            || remote_offer.peer_id != identity.node_id()
-            || derive_node_id(peer.public_key()) != remote_offer.node_id
+            || remote_offer.node_id != self.peer_id
+            || remote_offer.peer_id != self.local_id
         {
             return Err(SessionError::IdentityMismatch);
         }
 
-        let signature = ed25519_dalek::Signature::from_bytes(&remote_offer.signature);
+        let remote_context = SessionOfferContext {
+            sender: peer.statement(),
+            peer: identity.statement(),
+            protocol_version: SESSION_VERSION,
+            sender_node_id: &remote_offer.node_id,
+            peer_node_id: &remote_offer.peer_id,
+            ephemeral_public_key: &remote_offer.ephemeral_public_key,
+            nonce: &remote_offer.nonce,
+        };
 
-        DeviceIdentity::verify(peer.public_key(), &remote_offer.signing_bytes(), &signature)
-            .map_err(|_| SessionError::InvalidSignature)?;
+        verify_session_offer(&remote_context, &remote_offer.signature)?;
 
         if remote_offer.ephemeral_public_key == [0u8; 32] {
             return Err(SessionError::InvalidKeyExchange);
         }
 
         let remote_public = PublicKey::from(remote_offer.ephemeral_public_key);
-
         let shared_secret = self.ephemeral_secret.diffie_hellman(&remote_public);
 
         if shared_secret.as_bytes() == &[0u8; 32] {
             return Err(SessionError::InvalidKeyExchange);
         }
 
-        let transcript = canonical_transcript(&self.local_offer, remote_offer);
+        let transcript = canonical_transcript(
+            &self.local_statement,
+            &self.local_offer,
+            &self.peer_statement,
+            remote_offer,
+        );
 
         let salt = Sha256::digest(&transcript);
         let hkdf = Hkdf::<Sha256>::new(Some(&salt), shared_secret.as_bytes());
 
-        let mut key_material = [0u8; 64];
+        let mut key_material = Zeroizing::new([0u8; 64]);
 
-        hkdf.expand(KDF_DOMAIN, &mut key_material)
+        hkdf.expand(KDF_DOMAIN, &mut *key_material)
             .map_err(|_| SessionError::KeyDerivation)?;
 
         let session_digest = Sha256::digest(&transcript);
         let mut session_id = [0u8; 32];
         session_id.copy_from_slice(&session_digest);
 
-        // The lower NodeId always sends with the first key.
-        // The higher NodeId always sends with the second key.
-        let (send_key, receive_key) = if identity.node_id() < peer.node_id() {
+        // The lower NodeId sends with the first key.
+        // The higher NodeId sends with the second key.
+        let (send_key, receive_key) = if self.local_id < self.peer_id {
             (
                 key_material[..32].try_into().unwrap(),
                 key_material[32..].try_into().unwrap(),
@@ -238,8 +285,8 @@ impl SessionHandshake {
         key_material.zeroize();
 
         Ok(SecureSession {
-            local_id: identity.node_id(),
-            peer_id: peer.node_id(),
+            local_id: self.local_id,
+            peer_id: self.peer_id,
             session_id,
             send_key,
             receive_key,
@@ -249,20 +296,47 @@ impl SessionHandshake {
     }
 }
 
-fn canonical_transcript(first: &SessionOffer, second: &SessionOffer) -> Vec<u8> {
-    let (lower, higher) = if first.node_id < second.node_id {
-        (first, second)
-    } else {
-        (second, first)
-    };
-
-    let mut bytes = Vec::with_capacity(320);
+/// Build a canonical transcript independent of which peer constructs it.
+///
+/// Each identity statement is paired with its corresponding signed offer.
+/// Both pairs are ordered by NodeId so both devices hash identical bytes.
+fn canonical_transcript(
+    local_statement: &IdentityStatement,
+    local_offer: &SessionOffer,
+    peer_statement: &IdentityStatement,
+    peer_offer: &SessionOffer,
+) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(1024);
     bytes.extend_from_slice(KDF_DOMAIN);
-    bytes.extend_from_slice(&lower.signing_bytes());
-    bytes.extend_from_slice(&lower.signature);
-    bytes.extend_from_slice(&higher.signing_bytes());
-    bytes.extend_from_slice(&higher.signature);
+    bytes.extend_from_slice(&SESSION_VERSION.to_be_bytes());
+
+    if local_offer.node_id < peer_offer.node_id {
+        append_identity_offer_pair(&mut bytes, local_statement, local_offer);
+        append_identity_offer_pair(&mut bytes, peer_statement, peer_offer);
+    } else {
+        append_identity_offer_pair(&mut bytes, peer_statement, peer_offer);
+        append_identity_offer_pair(&mut bytes, local_statement, local_offer);
+    }
+
     bytes
+}
+
+fn append_identity_offer_pair(
+    output: &mut Vec<u8>,
+    statement: &IdentityStatement,
+    offer: &SessionOffer,
+) {
+    let statement_bytes = statement.to_bytes();
+
+    output.extend_from_slice(&(statement_bytes.len() as u32).to_be_bytes());
+    output.extend_from_slice(&statement_bytes);
+
+    output.extend_from_slice(&offer.version.to_be_bytes());
+    output.extend_from_slice(offer.node_id.as_bytes());
+    output.extend_from_slice(offer.peer_id.as_bytes());
+    output.extend_from_slice(&offer.ephemeral_public_key);
+    output.extend_from_slice(&offer.nonce);
+    output.extend_from_slice(&offer.signature);
 }
 
 impl SecureSession {
@@ -367,15 +441,23 @@ fn make_aad(session_id: &[u8; 32], sequence: u64) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::dsoftbus::handshake::{InitiatorHandshake, ResponderHandshake};
+    use byngonet_security::{Continent, CountryCode, CountryMapping};
+
+    fn identity(timestamp: u64) -> PersistentIdentity {
+        let mapping = CountryMapping::embedded().unwrap();
+        let country = CountryCode::parse("DE").unwrap();
+
+        PersistentIdentity::generate(Continent::Europe, Some(country), &mapping, timestamp).unwrap()
+    }
 
     fn authenticated_pair() -> (
-        DeviceIdentity,
-        DeviceIdentity,
+        PersistentIdentity,
+        PersistentIdentity,
         AuthenticatedPeer,
         AuthenticatedPeer,
     ) {
-        let alice = DeviceIdentity::generate().unwrap();
-        let bob = DeviceIdentity::generate().unwrap();
+        let alice = identity(1_800_000_000_000);
+        let bob = identity(1_800_000_000_001);
 
         let (alice_state, hello) = InitiatorHandshake::start(&alice).unwrap();
         let (bob_state, response) = ResponderHandshake::accept(&bob, hello).unwrap();
@@ -491,11 +573,44 @@ mod tests {
 
         let (_, mut bob_offer) = SessionHandshake::start(&bob, &bob_peer).unwrap();
 
-        bob_offer.peer_id = bob.node_id();
+        bob_offer.peer_id = bob_offer.node_id;
 
         assert!(matches!(
             alice_state.complete(&alice, &alice_peer, &bob_offer),
             Err(SessionError::IdentityMismatch)
         ));
+    }
+
+    #[test]
+    fn session_transcript_binds_complete_identity_statements() {
+        let (alice, bob, alice_peer, bob_peer) = authenticated_pair();
+
+        let (alice_state, alice_offer) = SessionHandshake::start(&alice, &alice_peer).unwrap();
+
+        let (bob_state, bob_offer) = SessionHandshake::start(&bob, &bob_peer).unwrap();
+
+        let first =
+            canonical_transcript(alice.statement(), &alice_offer, bob.statement(), &bob_offer);
+
+        let second =
+            canonical_transcript(bob.statement(), &bob_offer, alice.statement(), &alice_offer);
+
+        assert_eq!(first, second);
+
+        // Replacing one statement while retaining its offer must change
+        // the transcript, even if the offer bytes themselves are unchanged.
+        let replacement = identity(1_800_000_000_002);
+
+        let changed = canonical_transcript(
+            replacement.statement(),
+            &alice_offer,
+            bob.statement(),
+            &bob_offer,
+        );
+
+        assert_ne!(first, changed);
+
+        drop(alice_state);
+        drop(bob_state);
     }
 }

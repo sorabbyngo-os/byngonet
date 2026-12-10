@@ -1,0 +1,1766 @@
+use std::fs::File;
+use std::io::{Read, Write};
+use std::os::fd::{AsFd, OwnedFd};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use rustix::fs::{
+    CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, flock, fstat, fsync,
+    openat, openat2, renameat_with, unlinkat,
+};
+use rustix::process::geteuid;
+use sha2::{Digest, Sha256};
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::encrypted_storage::{
+    EncryptedStorageError, StoragePurpose, decrypt as decrypt_storage, encrypt as encrypt_storage,
+};
+use crate::identity_statement::{IDENTITY_STATEMENT_LENGTH, IdentityStatement};
+use crate::identity_transition::{IDENTITY_TRANSITION_LENGTH, IdentityTransition};
+use crate::mapping::CountryMapping;
+use crate::persistent_identity::{
+    PERSISTENT_IDENTITY_RECORD_LENGTH, PersistentIdentity, PersistentIdentityError,
+    PreparedIdentityTransition,
+};
+use crate::storage_key::{STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProviderError};
+
+const IDENTITY_FILE: &str = "identity.record";
+const JOURNAL_FILE: &str = "identity.transition";
+const JOURNAL_MAGIC: &[u8; 8] = b"BYNGJNL\0";
+const JOURNAL_VERSION: u32 = 1;
+const JOURNAL_CHECKSUM_LENGTH: usize = 32;
+const JOURNAL_HEADER_LENGTH: usize = 24;
+const LOCK_FILE: &str = ".identity.lock";
+const DIRECTORY_MODE: u32 = 0o700;
+const FILE_MODE: u32 = 0o600;
+const ENCRYPTED_ENVELOPE_HEADER_LENGTH: usize = 40;
+const ENCRYPTED_ENVELOPE_TAG_LENGTH: usize = 16;
+const MAX_ENCRYPTED_FILE_LENGTH: usize = 16 * 1024 * 1024 + ENCRYPTED_ENVELOPE_HEADER_LENGTH;
+
+#[derive(Debug)]
+pub enum SecureStoreError {
+    Io(std::io::Error),
+    UnsafeDirectory,
+    UnsafeFile,
+    InvalidRecord(PersistentIdentityError),
+    AlreadyExists,
+    PendingTransition,
+    InvalidJournal,
+    IdentityMismatch,
+    InvalidTransition,
+    StorageKeyProvider(StorageKeyProviderError),
+    EncryptedStorage(EncryptedStorageError),
+}
+
+impl std::fmt::Display for SecureStoreError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "identity storage I/O error: {e}"),
+            Self::UnsafeDirectory => write!(f, "identity storage directory is unsafe"),
+            Self::UnsafeFile => write!(f, "identity storage file is unsafe"),
+            Self::InvalidRecord(e) => write!(f, "invalid identity record: {e}"),
+            Self::AlreadyExists => write!(f, "an identity record already exists"),
+            Self::PendingTransition => write!(f, "an identity transition is pending recovery"),
+            Self::InvalidJournal => write!(f, "identity transition journal is invalid"),
+            Self::IdentityMismatch => {
+                write!(f, "stored identity does not match the requested transition")
+            }
+            Self::InvalidTransition => write!(f, "identity transition validation failed"),
+            Self::StorageKeyProvider(error) => write!(f, "storage-key provider error: {error}"),
+            Self::EncryptedStorage(error) => write!(f, "encrypted storage error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SecureStoreError {}
+
+impl From<StorageKeyProviderError> for SecureStoreError {
+    fn from(value: StorageKeyProviderError) -> Self {
+        Self::StorageKeyProvider(value)
+    }
+}
+
+impl From<EncryptedStorageError> for SecureStoreError {
+    fn from(value: EncryptedStorageError) -> Self {
+        Self::EncryptedStorage(value)
+    }
+}
+
+impl From<std::io::Error> for SecureStoreError {
+    fn from(value: std::io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<rustix::io::Errno> for SecureStoreError {
+    fn from(value: rustix::io::Errno) -> Self {
+        Self::Io(std::io::Error::from(value))
+    }
+}
+
+#[cfg(test)]
+#[derive(Default)]
+struct TestKeyProvider {
+    key: std::sync::Mutex<Option<[u8; STORAGE_KEY_LENGTH]>>,
+}
+
+#[cfg(test)]
+impl StorageKeyProvider for TestKeyProvider {
+    fn load_key(&self) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, StorageKeyProviderError> {
+        let guard = self
+            .key
+            .lock()
+            .map_err(|_| StorageKeyProviderError::Backend("test key mutex poisoned".into()))?;
+
+        guard
+            .as_ref()
+            .copied()
+            .map(Zeroizing::new)
+            .ok_or(StorageKeyProviderError::NotFound)
+    }
+
+    fn create_key(&self) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, StorageKeyProviderError> {
+        let mut candidate = [0u8; STORAGE_KEY_LENGTH];
+
+        if getrandom::fill(&mut candidate).is_err() {
+            candidate.zeroize();
+            return Err(StorageKeyProviderError::Backend(
+                "test key generation failed".into(),
+            ));
+        }
+
+        let mut guard = match self.key.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                candidate.zeroize();
+                return Err(StorageKeyProviderError::Backend(
+                    "test key mutex poisoned".into(),
+                ));
+            }
+        };
+
+        if guard.is_some() {
+            candidate.zeroize();
+            return Err(StorageKeyProviderError::AlreadyExists);
+        }
+
+        *guard = Some(candidate);
+        Ok(Zeroizing::new(candidate))
+    }
+}
+
+#[cfg(test)]
+impl TestKeyProvider {
+    fn remove_key(&self) {
+        let mut guard = self.key.lock().expect("test key mutex");
+        if let Some(mut key) = guard.take() {
+            key.zeroize();
+        }
+    }
+}
+
+#[cfg(test)]
+impl Drop for TestKeyProvider {
+    fn drop(&mut self) {
+        if let Ok(guard) = self.key.get_mut() {
+            if let Some(key) = guard.as_mut() {
+                key.zeroize();
+            }
+        }
+    }
+}
+
+pub struct SecureIdentityStore {
+    directory: File,
+    _lock: File,
+    _path: PathBuf,
+    _key_provider: Arc<dyn StorageKeyProvider>,
+}
+
+impl SecureIdentityStore {
+    /// Open an existing, owner-controlled directory without following
+    /// symlinks in any path component.
+    ///
+    /// The directory must be owned by the effective UID and have mode 0700.
+    pub fn open(
+        path: impl AsRef<Path>,
+        key_provider: Arc<dyn StorageKeyProvider>,
+    ) -> Result<Self, SecureStoreError> {
+        let path = path.as_ref();
+
+        let directory_fd = openat2(
+            CWD,
+            path,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::NO_SYMLINKS | ResolveFlags::NO_MAGICLINKS,
+        )?;
+
+        let directory = File::from(directory_fd);
+        Self::validate_directory(&directory)?;
+
+        let lock_fd = openat(
+            directory.as_fd(),
+            LOCK_FILE,
+            OFlags::RDWR | OFlags::CREATE | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(FILE_MODE),
+        )?;
+
+        let lock = File::from(lock_fd);
+        Self::validate_file(&lock)?;
+
+        // Keep the exclusive lock for the lifetime of this store handle.
+        flock(lock.as_fd(), FlockOperation::LockExclusive)?;
+
+        Ok(Self {
+            directory,
+            _lock: lock,
+            _path: path.to_path_buf(),
+            _key_provider: key_provider,
+        })
+    }
+
+    fn validate_directory(file: &File) -> Result<(), SecureStoreError> {
+        let stat = fstat(file.as_fd())?;
+        let mode = stat.st_mode as u32;
+
+        if !FileType::from_raw_mode(stat.st_mode).is_dir()
+            || stat.st_uid != geteuid().as_raw()
+            || (mode & 0o7777) != DIRECTORY_MODE
+        {
+            return Err(SecureStoreError::UnsafeDirectory);
+        }
+
+        Ok(())
+    }
+
+    fn validate_file(file: &File) -> Result<(), SecureStoreError> {
+        let stat = fstat(file.as_fd())?;
+        let mode = stat.st_mode as u32;
+
+        if !FileType::from_raw_mode(stat.st_mode).is_file()
+            || stat.st_uid != geteuid().as_raw()
+            || (mode & 0o7777) != FILE_MODE
+            || stat.st_nlink != 1
+        {
+            return Err(SecureStoreError::UnsafeFile);
+        }
+
+        Ok(())
+    }
+
+    fn load_storage_key(&self) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, SecureStoreError> {
+        self._key_provider
+            .load_key()
+            .map_err(SecureStoreError::StorageKeyProvider)
+    }
+
+    /// Confirm that no identity exists before allowing first-time key creation.
+    fn ensure_identity_absent(&self) -> Result<(), SecureStoreError> {
+        match openat(
+            self.directory.as_fd(),
+            IDENTITY_FILE,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let file = File::from(fd);
+                Self::validate_file(&file)?;
+                Err(SecureStoreError::AlreadyExists)
+            }
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(SecureStoreError::from(error)),
+        }
+    }
+
+    /// Load an existing key, or explicitly initialize one for a new identity.
+    /// This must only be called after confirming that identity and journal
+    /// files are absent. A racing creator is handled by reloading its key.
+    fn load_or_create_storage_key(
+        &self,
+    ) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, SecureStoreError> {
+        match self._key_provider.load_key() {
+            Ok(key) => Ok(key),
+            Err(StorageKeyProviderError::NotFound) => match self._key_provider.create_key() {
+                Ok(key) => Ok(key),
+                Err(StorageKeyProviderError::AlreadyExists) => self.load_storage_key(),
+                Err(error) => Err(SecureStoreError::StorageKeyProvider(error)),
+            },
+            Err(error) => Err(SecureStoreError::StorageKeyProvider(error)),
+        }
+    }
+
+    fn ensure_no_pending_journal(&self) -> Result<(), SecureStoreError> {
+        match openat(
+            self.directory.as_fd(),
+            JOURNAL_FILE,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let file = File::from(fd);
+                Self::validate_file(&file)?;
+                Err(SecureStoreError::PendingTransition)
+            }
+            Err(rustix::io::Errno::NOENT) => Ok(()),
+            Err(error) => Err(SecureStoreError::from(error)),
+        }
+    }
+
+    fn read_journal(&self) -> Result<Zeroizing<Vec<u8>>, SecureStoreError> {
+        let fd = openat(
+            self.directory.as_fd(),
+            JOURNAL_FILE,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+
+        let file = File::from(fd);
+        Self::validate_file(&file)?;
+
+        let stat = fstat(file.as_fd())?;
+        let file_length =
+            usize::try_from(stat.st_size).map_err(|_| SecureStoreError::InvalidJournal)?;
+
+        if !(ENCRYPTED_ENVELOPE_HEADER_LENGTH + ENCRYPTED_ENVELOPE_TAG_LENGTH
+            ..=MAX_ENCRYPTED_FILE_LENGTH)
+            .contains(&file_length)
+        {
+            return Err(SecureStoreError::InvalidJournal);
+        }
+
+        let mut envelope = Zeroizing::new(vec![0u8; file_length]);
+        let mut reader = &file;
+        reader.read_exact(&mut envelope)?;
+
+        let key = self.load_storage_key()?;
+        decrypt_storage(&key, StoragePurpose::TransitionJournal, &envelope)
+            .map_err(SecureStoreError::EncryptedStorage)
+    }
+
+    fn load_identity_without_recovery(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<PersistentIdentity, SecureStoreError> {
+        let fd = openat(
+            self.directory.as_fd(),
+            IDENTITY_FILE,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+
+        let file = File::from(fd);
+        Self::validate_file(&file)?;
+
+        let stat = fstat(file.as_fd())?;
+        let file_length =
+            usize::try_from(stat.st_size).map_err(|_| SecureStoreError::UnsafeFile)?;
+
+        if !(ENCRYPTED_ENVELOPE_HEADER_LENGTH + ENCRYPTED_ENVELOPE_TAG_LENGTH
+            ..=MAX_ENCRYPTED_FILE_LENGTH)
+            .contains(&file_length)
+        {
+            return Err(SecureStoreError::UnsafeFile);
+        }
+
+        let mut envelope = Zeroizing::new(vec![0u8; file_length]);
+        let mut reader = &file;
+        reader.read_exact(&mut envelope)?;
+
+        let key = self.load_storage_key()?;
+        let plaintext = decrypt_storage(&key, StoragePurpose::Identity, &envelope)
+            .map_err(SecureStoreError::EncryptedStorage)?;
+
+        if plaintext.len() != PERSISTENT_IDENTITY_RECORD_LENGTH {
+            return Err(SecureStoreError::UnsafeFile);
+        }
+
+        PersistentIdentity::from_record_bytes(&plaintext, mapping)
+            .map_err(SecureStoreError::InvalidRecord)
+    }
+
+    fn random_temporary_name(prefix: &str) -> Result<String, SecureStoreError> {
+        let mut random = [0u8; 16];
+
+        if let Err(error) = getrandom::fill(&mut random) {
+            random.zeroize();
+            return Err(SecureStoreError::Io(std::io::Error::other(
+                error.to_string(),
+            )));
+        }
+
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+        random.zeroize();
+
+        Ok(format!(".{prefix}.tmp-{suffix}"))
+    }
+
+    fn remove_journal(&self) -> Result<(), SecureStoreError> {
+        unlinkat(
+            self.directory.as_fd(),
+            JOURNAL_FILE,
+            rustix::fs::AtFlags::empty(),
+        )?;
+
+        fsync(self.directory.as_fd())?;
+        Ok(())
+    }
+
+    fn replace_identity_record(&self, plaintext: &[u8]) -> Result<(), SecureStoreError> {
+        let key = self.load_storage_key()?;
+        let envelope = encrypt_storage(&key, StoragePurpose::Identity, plaintext)
+            .map_err(SecureStoreError::EncryptedStorage)?;
+
+        let temporary_name = Self::random_temporary_name("identity-replace")?;
+        self.write_temporary_to(
+            &temporary_name,
+            IDENTITY_FILE,
+            RenameFlags::empty(),
+            &envelope,
+        )
+    }
+
+    fn recover_pending_transition(&self, mapping: &CountryMapping) -> Result<(), SecureStoreError> {
+        let journal_bytes = match self.read_journal() {
+            Ok(bytes) => bytes,
+            Err(SecureStoreError::Io(error)) if error.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(());
+            }
+            Err(error) => return Err(error),
+        };
+        let journal = decode_journal(&journal_bytes, mapping)?;
+
+        // A missing, corrupt, or unrelated current identity is a hard failure.
+        // Do not remove the journal or generate another identity.
+        let current = self.load_identity_without_recovery(mapping)?;
+
+        let current_statement = current.statement().to_bytes();
+        let previous_statement = journal.previous_statement.to_bytes();
+        let new_statement = journal.new_identity.statement().to_bytes();
+
+        if current_statement == previous_statement {
+            let new_record = journal.new_identity.to_record_bytes();
+            self.replace_identity_record(&new_record)?;
+        } else if current_statement != new_statement {
+            return Err(SecureStoreError::IdentityMismatch);
+        }
+
+        // If the new identity was already published, this only cleans up.
+        // If it was not published, replacement above completed it first.
+        self.remove_journal()
+    }
+
+    /// Load the existing identity, completing a validated pending transition
+    /// before returning it. Missing and corrupt records are never regenerated.
+    pub fn load(&self, mapping: &CountryMapping) -> Result<PersistentIdentity, SecureStoreError> {
+        self.recover_pending_transition(mapping)?;
+        self.load_identity_without_recovery(mapping)
+    }
+
+    /// Replace the stored identity using a prepared, signed transition.
+    ///
+    /// The journal is durably published before the identity record is replaced.
+    /// If replacement or cleanup is interrupted, a later load can recover it.
+    pub fn transition_identity(
+        &self,
+        current: &PersistentIdentity,
+        prepared: &PreparedIdentityTransition,
+        mapping: &CountryMapping,
+    ) -> Result<(), SecureStoreError> {
+        self.ensure_no_pending_journal()?;
+
+        let stored_current = self.load_identity_without_recovery(mapping)?;
+
+        if stored_current.statement().to_bytes() != current.statement().to_bytes() {
+            return Err(SecureStoreError::IdentityMismatch);
+        }
+
+        let new_identity = stored_current
+            .materialize_transition(prepared)
+            .map_err(|_| SecureStoreError::InvalidTransition)?;
+
+        let journal_bytes = encode_journal(
+            stored_current.statement(),
+            &new_identity,
+            prepared.transition(),
+        )?;
+
+        let storage_key = self.load_storage_key()?;
+        let encrypted_journal = encrypt_storage(
+            &storage_key,
+            StoragePurpose::TransitionJournal,
+            &journal_bytes,
+        )
+        .map_err(SecureStoreError::EncryptedStorage)?;
+
+        let journal_temp = Self::random_temporary_name("identity-journal")?;
+
+        self.write_temporary_to(
+            &journal_temp,
+            JOURNAL_FILE,
+            RenameFlags::NOREPLACE,
+            &encrypted_journal,
+        )
+        .map_err(|error| match error {
+            SecureStoreError::Io(ref io_error)
+                if io_error.kind() == std::io::ErrorKind::AlreadyExists =>
+            {
+                SecureStoreError::PendingTransition
+            }
+            other => other,
+        })?;
+
+        let new_record = new_identity.to_record_bytes();
+        self.replace_identity_record(&new_record)?;
+
+        self.remove_journal()
+    }
+
+    /// Create the first identity atomically. This operation never overwrites
+    /// an existing identity record.
+    pub fn create_new(&self, identity: &PersistentIdentity) -> Result<(), SecureStoreError> {
+        self.ensure_no_pending_journal()?;
+        self.ensure_identity_absent()?;
+
+        // Only explicit first-time creation may initialize a missing key.
+        // Existing orphan keys are reused; existing keys are never replaced.
+        let storage_key = self.load_or_create_storage_key()?;
+
+        let plaintext = identity.to_record_bytes();
+        let envelope = encrypt_storage(&storage_key, StoragePurpose::Identity, &plaintext)
+            .map_err(SecureStoreError::EncryptedStorage)?;
+
+        let temporary_name = Self::random_temporary_name("identity")?;
+        self.write_temporary_and_publish(&temporary_name, &envelope)
+    }
+
+    fn write_temporary_and_publish(
+        &self,
+        temporary_name: &str,
+        bytes: &[u8],
+    ) -> Result<(), SecureStoreError> {
+        self.write_temporary_to(temporary_name, IDENTITY_FILE, RenameFlags::NOREPLACE, bytes)
+            .map_err(|error| match error {
+                SecureStoreError::Io(ref io_error)
+                    if io_error.kind() == std::io::ErrorKind::AlreadyExists =>
+                {
+                    SecureStoreError::AlreadyExists
+                }
+                other => other,
+            })
+    }
+
+    fn write_temporary_to(
+        &self,
+        temporary_name: &str,
+        target_name: &str,
+        rename_flags: RenameFlags,
+        bytes: &[u8],
+    ) -> Result<(), SecureStoreError> {
+        let fd: OwnedFd = openat(
+            self.directory.as_fd(),
+            temporary_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::from_bits_truncate(FILE_MODE),
+        )?;
+
+        let file = File::from(fd);
+
+        let write_result = (|| -> Result<(), SecureStoreError> {
+            Self::validate_file(&file)?;
+
+            let mut writer = &file;
+            writer.write_all(bytes)?;
+            file.sync_all()?;
+
+            renameat_with(
+                self.directory.as_fd(),
+                temporary_name,
+                self.directory.as_fd(),
+                target_name,
+                rename_flags,
+            )?;
+
+            fsync(self.directory.as_fd())?;
+            Ok(())
+        })();
+
+        if write_result.is_err() {
+            let _ = unlinkat(
+                self.directory.as_fd(),
+                temporary_name,
+                rustix::fs::AtFlags::empty(),
+            );
+        }
+
+        write_result
+    }
+}
+
+struct DecodedJournal {
+    previous_statement: IdentityStatement,
+    new_identity: PersistentIdentity,
+}
+
+fn encode_journal(
+    previous_statement: &IdentityStatement,
+    new_identity: &PersistentIdentity,
+    transition: &IdentityTransition,
+) -> Result<Zeroizing<Vec<u8>>, SecureStoreError> {
+    let previous_bytes = previous_statement.to_bytes();
+    let new_record = new_identity.to_record_bytes();
+    let transition_bytes = transition.to_bytes();
+
+    if previous_bytes.len() != IDENTITY_STATEMENT_LENGTH
+        || new_record.len() != PERSISTENT_IDENTITY_RECORD_LENGTH
+        || transition_bytes.len() != IDENTITY_TRANSITION_LENGTH
+    {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    let previous_len =
+        u32::try_from(previous_bytes.len()).map_err(|_| SecureStoreError::InvalidJournal)?;
+    let record_len =
+        u32::try_from(new_record.len()).map_err(|_| SecureStoreError::InvalidJournal)?;
+    let transition_len =
+        u32::try_from(transition_bytes.len()).map_err(|_| SecureStoreError::InvalidJournal)?;
+
+    let payload_len = previous_bytes
+        .len()
+        .checked_add(new_record.len())
+        .and_then(|length| length.checked_add(transition_bytes.len()))
+        .ok_or(SecureStoreError::InvalidJournal)?;
+
+    let total_len = JOURNAL_HEADER_LENGTH
+        .checked_add(payload_len)
+        .and_then(|length| length.checked_add(JOURNAL_CHECKSUM_LENGTH))
+        .ok_or(SecureStoreError::InvalidJournal)?;
+
+    let mut output = Zeroizing::new(Vec::with_capacity(total_len));
+
+    output.extend_from_slice(JOURNAL_MAGIC);
+    output.extend_from_slice(&JOURNAL_VERSION.to_be_bytes());
+    output.extend_from_slice(&previous_len.to_be_bytes());
+    output.extend_from_slice(&record_len.to_be_bytes());
+    output.extend_from_slice(&transition_len.to_be_bytes());
+
+    output.extend_from_slice(&previous_bytes);
+    output.extend_from_slice(new_record.as_slice());
+    output.extend_from_slice(&transition_bytes);
+
+    let checksum: [u8; JOURNAL_CHECKSUM_LENGTH] = Sha256::digest(&output[..]).into();
+    output.extend_from_slice(&checksum);
+
+    if output.len() != total_len {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    Ok(output)
+}
+
+fn decode_journal(
+    bytes: &[u8],
+    mapping: &CountryMapping,
+) -> Result<DecodedJournal, SecureStoreError> {
+    if bytes.len() < JOURNAL_HEADER_LENGTH + JOURNAL_CHECKSUM_LENGTH || &bytes[..8] != JOURNAL_MAGIC
+    {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    let version = u32::from_be_bytes(
+        bytes[8..12]
+            .try_into()
+            .map_err(|_| SecureStoreError::InvalidJournal)?,
+    );
+    if version != JOURNAL_VERSION {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    let previous_len = u32::from_be_bytes(
+        bytes[12..16]
+            .try_into()
+            .map_err(|_| SecureStoreError::InvalidJournal)?,
+    ) as usize;
+
+    let record_len = u32::from_be_bytes(
+        bytes[16..20]
+            .try_into()
+            .map_err(|_| SecureStoreError::InvalidJournal)?,
+    ) as usize;
+
+    let transition_len = u32::from_be_bytes(
+        bytes[20..24]
+            .try_into()
+            .map_err(|_| SecureStoreError::InvalidJournal)?,
+    ) as usize;
+
+    if previous_len != IDENTITY_STATEMENT_LENGTH
+        || record_len != PERSISTENT_IDENTITY_RECORD_LENGTH
+        || transition_len != IDENTITY_TRANSITION_LENGTH
+    {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    let payload_end = JOURNAL_HEADER_LENGTH
+        .checked_add(previous_len)
+        .and_then(|length| length.checked_add(record_len))
+        .and_then(|length| length.checked_add(transition_len))
+        .ok_or(SecureStoreError::InvalidJournal)?;
+
+    let expected_len = payload_end
+        .checked_add(JOURNAL_CHECKSUM_LENGTH)
+        .ok_or(SecureStoreError::InvalidJournal)?;
+
+    if bytes.len() != expected_len {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    let expected_checksum: [u8; JOURNAL_CHECKSUM_LENGTH] =
+        Sha256::digest(&bytes[..payload_end]).into();
+
+    if bytes[payload_end..] != expected_checksum {
+        return Err(SecureStoreError::InvalidJournal);
+    }
+
+    let previous_start = JOURNAL_HEADER_LENGTH;
+    let previous_end = previous_start + previous_len;
+    let record_end = previous_end + record_len;
+    let transition_end = record_end + transition_len;
+
+    let previous_statement =
+        IdentityStatement::from_bytes(&bytes[previous_start..previous_end], mapping)
+            .map_err(|_| SecureStoreError::InvalidJournal)?;
+
+    let new_identity =
+        PersistentIdentity::from_record_bytes(&bytes[previous_end..record_end], mapping)
+            .map_err(|_| SecureStoreError::InvalidJournal)?;
+
+    let transition = IdentityTransition::from_bytes(&bytes[record_end..transition_end], mapping)
+        .map_err(|_| SecureStoreError::InvalidJournal)?;
+
+    transition
+        .verify(&previous_statement, new_identity.statement())
+        .map_err(|_| SecureStoreError::InvalidTransition)?;
+
+    Ok(DecodedJournal {
+        previous_statement,
+        new_identity,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mapping::{Continent, CountryCode};
+    use std::fs;
+    use std::io::{Seek, SeekFrom};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[derive(Clone, Copy)]
+    enum ScriptedLoad {
+        Missing,
+        Locked,
+    }
+
+    #[derive(Clone, Copy)]
+    enum ScriptedCreate {
+        Locked,
+        AlreadyExistsRace,
+    }
+
+    struct ScriptedKeyProvider {
+        key: std::sync::Mutex<Option<[u8; STORAGE_KEY_LENGTH]>>,
+        load_behavior: ScriptedLoad,
+        create_behavior: ScriptedCreate,
+        load_calls: std::sync::atomic::AtomicUsize,
+        create_calls: std::sync::atomic::AtomicUsize,
+    }
+
+    impl ScriptedKeyProvider {
+        fn new(load_behavior: ScriptedLoad, create_behavior: ScriptedCreate) -> Self {
+            Self {
+                key: std::sync::Mutex::new(None),
+                load_behavior,
+                create_behavior,
+                load_calls: std::sync::atomic::AtomicUsize::new(0),
+                create_calls: std::sync::atomic::AtomicUsize::new(0),
+            }
+        }
+    }
+
+    impl StorageKeyProvider for ScriptedKeyProvider {
+        fn load_key(&self) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, StorageKeyProviderError> {
+            self.load_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            let guard = self.key.lock().map_err(|_| {
+                StorageKeyProviderError::Backend("scripted key mutex poisoned".into())
+            })?;
+
+            if let Some(key) = guard.as_ref() {
+                return Ok(Zeroizing::new(*key));
+            }
+
+            match self.load_behavior {
+                ScriptedLoad::Missing => Err(StorageKeyProviderError::NotFound),
+                ScriptedLoad::Locked => Err(StorageKeyProviderError::Locked),
+            }
+        }
+
+        fn create_key(
+            &self,
+        ) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, StorageKeyProviderError> {
+            self.create_calls
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+
+            match self.create_behavior {
+                ScriptedCreate::Locked => Err(StorageKeyProviderError::Locked),
+                ScriptedCreate::AlreadyExistsRace => {
+                    let mut candidate = [0u8; STORAGE_KEY_LENGTH];
+                    if getrandom::fill(&mut candidate).is_err() {
+                        candidate.zeroize();
+                        return Err(StorageKeyProviderError::Backend(
+                            "scripted key generation failed".into(),
+                        ));
+                    }
+
+                    let mut guard = match self.key.lock() {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            candidate.zeroize();
+                            return Err(StorageKeyProviderError::Backend(
+                                "scripted key mutex poisoned".into(),
+                            ));
+                        }
+                    };
+
+                    if guard.is_some() {
+                        candidate.zeroize();
+                        return Err(StorageKeyProviderError::AlreadyExists);
+                    }
+
+                    *guard = Some(candidate);
+                    candidate.zeroize();
+
+                    Err(StorageKeyProviderError::AlreadyExists)
+                }
+            }
+        }
+    }
+
+    impl Drop for ScriptedKeyProvider {
+        fn drop(&mut self) {
+            if let Ok(guard) = self.key.get_mut() {
+                if let Some(key) = guard.as_mut() {
+                    key.zeroize();
+                }
+            }
+        }
+    }
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random).expect("test randomness");
+
+            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            random.zeroize();
+
+            let path = std::env::temp_dir().join(format!("byngonet-security-test-{suffix}"));
+
+            fs::create_dir(&path).expect("create test directory");
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700))
+                .expect("set test directory permissions");
+
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn fixture() -> (CountryMapping, PersistentIdentity) {
+        let mapping = CountryMapping::embedded().expect("embedded mapping");
+        let country = CountryCode::parse("KE").expect("country code");
+
+        let timestamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system clock")
+            .as_millis() as u64;
+
+        let identity =
+            PersistentIdentity::generate(Continent::Africa, Some(country), &mapping, timestamp)
+                .expect("generate identity");
+
+        (mapping, identity)
+    }
+
+    #[test]
+    fn storage_key_load_failure_never_attempts_key_creation() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+
+        let provider = Arc::new(ScriptedKeyProvider::new(
+            ScriptedLoad::Locked,
+            ScriptedCreate::Locked,
+        ));
+
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+        let result = store.create_new(&identity);
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::StorageKeyProvider(
+                StorageKeyProviderError::Locked
+            ))
+        ));
+
+        assert_eq!(
+            provider
+                .load_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            provider
+                .create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            0
+        );
+        assert!(!directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn storage_key_creation_failure_does_not_publish_identity() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+
+        let provider = Arc::new(ScriptedKeyProvider::new(
+            ScriptedLoad::Missing,
+            ScriptedCreate::Locked,
+        ));
+
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+        let result = store.create_new(&identity);
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::StorageKeyProvider(
+                StorageKeyProviderError::Locked
+            ))
+        ));
+
+        assert_eq!(
+            provider
+                .load_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert_eq!(
+            provider
+                .create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+        assert!(!directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn storage_key_creation_race_reloads_existing_key() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+
+        let provider = Arc::new(ScriptedKeyProvider::new(
+            ScriptedLoad::Missing,
+            ScriptedCreate::AlreadyExistsRace,
+        ));
+
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        assert_eq!(
+            provider
+                .load_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            2
+        );
+        assert_eq!(
+            provider
+                .create_calls
+                .load(std::sync::atomic::Ordering::SeqCst),
+            1
+        );
+
+        let restored = store.load(&mapping).unwrap();
+        assert_eq!(restored.statement(), identity.statement());
+        assert!(directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn creates_and_reloads_identity() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let restored = store.load(&mapping).unwrap();
+
+        assert_eq!(restored.node_id(), identity.node_id());
+        assert_eq!(
+            restored.key_pair().public_key(),
+            identity.key_pair().public_key()
+        );
+        assert_eq!(restored.key_pair().key_id(), identity.key_pair().key_id());
+        assert_eq!(restored.statement(), identity.statement());
+
+        let metadata = fs::metadata(directory.path().join(IDENTITY_FILE)).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, FILE_MODE);
+        assert_eq!(metadata.nlink(), 1);
+    }
+
+    #[test]
+    fn missing_identity_is_not_treated_as_corruption_or_regenerated() {
+        let directory = TestDirectory::new();
+        let (mapping, _) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        let result = store.load(&mapping);
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::Io(ref error))
+                if error.kind() == std::io::ErrorKind::NotFound
+        ));
+
+        assert!(!directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn opening_store_does_not_create_storage_key() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(TestKeyProvider::default());
+
+        let _store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        assert!(provider.key.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_identity_creation_initializes_storage_key() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let provider = Arc::new(TestKeyProvider::default());
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        assert!(provider.key.lock().unwrap().is_none());
+
+        store.create_new(&identity).unwrap();
+
+        assert!(provider.key.lock().unwrap().is_some());
+        assert!(directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn loading_existing_identity_with_missing_key_fails_closed() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let provider = Arc::new(TestKeyProvider::default());
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        store.create_new(&identity).unwrap();
+        provider.remove_key();
+
+        let result = store.load(&mapping);
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::StorageKeyProvider(
+                StorageKeyProviderError::NotFound
+            ))
+        ));
+        assert!(provider.key.lock().unwrap().is_none());
+    }
+
+    #[test]
+    fn explicit_creation_reuses_orphaned_storage_key() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let provider = Arc::new(TestKeyProvider::default());
+
+        // Simulate a key created before a crash interrupted identity creation.
+        let orphaned_key = provider.create_key().unwrap();
+        drop(orphaned_key);
+
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let restored = store.load(&mapping).unwrap();
+
+        assert_eq!(restored.statement(), identity.statement());
+        assert!(provider.key.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn existing_identity_with_missing_key_is_never_given_replacement_key() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let provider = Arc::new(TestKeyProvider::default());
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        store.create_new(&identity).unwrap();
+        provider.remove_key();
+
+        let result = store.create_new(&identity);
+
+        assert!(matches!(result, Err(SecureStoreError::AlreadyExists)));
+        assert!(provider.key.lock().unwrap().is_none());
+        assert!(directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn refuses_to_overwrite_existing_identity() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        assert!(matches!(
+            store.create_new(&identity),
+            Err(SecureStoreError::AlreadyExists)
+        ));
+    }
+
+    #[test]
+    fn rejects_directory_with_unsafe_permissions() {
+        let directory = TestDirectory::new();
+
+        fs::set_permissions(directory.path(), fs::Permissions::from_mode(0o750)).unwrap();
+
+        assert!(matches!(
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default())),
+            Err(SecureStoreError::UnsafeDirectory)
+        ));
+    }
+
+    #[test]
+    fn rejects_symlink_identity_file() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let target = directory.path().join("external-record");
+        fs::copy(directory.path().join(IDENTITY_FILE), &target).unwrap();
+
+        fs::remove_file(directory.path().join(IDENTITY_FILE)).unwrap();
+        symlink(&target, directory.path().join(IDENTITY_FILE)).unwrap();
+
+        assert!(store.load(&CountryMapping::embedded().unwrap()).is_err());
+    }
+
+    #[test]
+    fn rejects_hard_linked_identity_file() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        fs::hard_link(
+            directory.path().join(IDENTITY_FILE),
+            directory.path().join("second-link"),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.load(&CountryMapping::embedded().unwrap()),
+            Err(SecureStoreError::UnsafeFile)
+        ));
+    }
+
+    #[test]
+    fn rejects_corrupted_identity_record() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let path = directory.path().join(IDENTITY_FILE);
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+
+        file.seek(SeekFrom::Start(20)).unwrap();
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(&mut file, &mut byte).unwrap();
+        byte[0] ^= 1;
+        file.seek(SeekFrom::Start(20)).unwrap();
+        std::io::Write::write_all(&mut file, &byte).unwrap();
+        file.sync_all().unwrap();
+
+        assert!(matches!(
+            store.load(&CountryMapping::embedded().unwrap()),
+            Err(SecureStoreError::EncryptedStorage(
+                EncryptedStorageError::AuthenticationFailed
+            ))
+        ));
+    }
+
+    fn install_test_journal(
+        store: &SecureIdentityStore,
+        previous: &IdentityStatement,
+        next: &PersistentIdentity,
+        transition: &IdentityTransition,
+    ) {
+        let journal_bytes =
+            encode_journal(previous, next, transition).expect("encode test journal");
+        let key = store.load_storage_key().expect("load test storage key");
+        let encrypted_journal =
+            encrypt_storage(&key, StoragePurpose::TransitionJournal, &journal_bytes)
+                .expect("encrypt test journal");
+
+        let temporary_name = SecureIdentityStore::random_temporary_name("test-journal")
+            .expect("generate journal temporary name");
+
+        store
+            .write_temporary_to(
+                &temporary_name,
+                JOURNAL_FILE,
+                RenameFlags::NOREPLACE,
+                &encrypted_journal,
+            )
+            .expect("publish test journal");
+    }
+
+    #[test]
+    fn completes_identity_transition_and_reloads_new_identity() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let country = CountryCode::parse("UG").unwrap();
+        let prepared = identity
+            .prepare_transition(
+                Continent::Africa,
+                Some(country),
+                &mapping,
+                1_800_000_600_000,
+            )
+            .unwrap();
+
+        let expected = identity.materialize_transition(&prepared).unwrap();
+
+        store
+            .transition_identity(&identity, &prepared, &mapping)
+            .unwrap();
+
+        let restored = store.load(&mapping).unwrap();
+
+        assert_eq!(restored.node_id(), expected.node_id());
+        assert_eq!(restored.statement(), expected.statement());
+        assert_eq!(
+            restored.key_pair().public_key(),
+            expected.key_pair().public_key()
+        );
+        assert!(!directory.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn recovers_transition_when_old_identity_is_still_stored() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let country = CountryCode::parse("UG").unwrap();
+        let prepared = identity
+            .prepare_transition(
+                Continent::Africa,
+                Some(country),
+                &mapping,
+                1_800_000_610_000,
+            )
+            .unwrap();
+
+        let expected = identity.materialize_transition(&prepared).unwrap();
+
+        install_test_journal(
+            &store,
+            identity.statement(),
+            &expected,
+            prepared.transition(),
+        );
+
+        let restored = store.load(&mapping).unwrap();
+
+        assert_eq!(restored.statement(), expected.statement());
+        assert_eq!(restored.node_id(), expected.node_id());
+        assert!(!directory.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn recovers_transition_when_new_identity_is_already_stored() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let country = CountryCode::parse("UG").unwrap();
+        let prepared = identity
+            .prepare_transition(
+                Continent::Africa,
+                Some(country),
+                &mapping,
+                1_800_000_620_000,
+            )
+            .unwrap();
+
+        let expected = identity.materialize_transition(&prepared).unwrap();
+
+        install_test_journal(
+            &store,
+            identity.statement(),
+            &expected,
+            prepared.transition(),
+        );
+
+        let mut record = expected.to_record_bytes();
+        store.replace_identity_record(&record).unwrap();
+        record.zeroize();
+
+        let restored = store.load(&mapping).unwrap();
+
+        assert_eq!(restored.statement(), expected.statement());
+        assert_eq!(restored.node_id(), expected.node_id());
+        assert!(!directory.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn rejects_corrupt_journal_without_changing_identity() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let temporary_name = SecureIdentityStore::random_temporary_name("test-journal").unwrap();
+
+        store
+            .write_temporary_to(
+                &temporary_name,
+                JOURNAL_FILE,
+                RenameFlags::NOREPLACE,
+                b"broken",
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.load(&mapping),
+            Err(SecureStoreError::InvalidJournal)
+        ));
+
+        let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+
+        assert_eq!(unchanged.statement(), identity.statement());
+        assert!(directory.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn rejects_recovery_when_current_identity_matches_neither_journal_state() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let country = CountryCode::parse("UG").unwrap();
+        let prepared = identity
+            .prepare_transition(
+                Continent::Africa,
+                Some(country),
+                &mapping,
+                1_800_000_630_000,
+            )
+            .unwrap();
+
+        let expected = identity.materialize_transition(&prepared).unwrap();
+
+        install_test_journal(
+            &store,
+            identity.statement(),
+            &expected,
+            prepared.transition(),
+        );
+
+        let (_, unrelated_identity) = fixture();
+        let mut unrelated_record = unrelated_identity.to_record_bytes();
+
+        store.replace_identity_record(&unrelated_record).unwrap();
+        unrelated_record.zeroize();
+
+        assert!(matches!(
+            store.load(&mapping),
+            Err(SecureStoreError::IdentityMismatch)
+        ));
+
+        let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+
+        assert_eq!(unchanged.statement(), unrelated_identity.statement());
+        assert!(directory.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn refuses_create_new_while_transition_journal_exists() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let country = CountryCode::parse("UG").unwrap();
+        let prepared = identity
+            .prepare_transition(
+                Continent::Africa,
+                Some(country),
+                &mapping,
+                1_800_000_640_000,
+            )
+            .unwrap();
+
+        let expected = identity.materialize_transition(&prepared).unwrap();
+
+        install_test_journal(
+            &store,
+            identity.statement(),
+            &expected,
+            prepared.transition(),
+        );
+
+        let (_, another_identity) = fixture();
+
+        assert!(matches!(
+            store.create_new(&another_identity),
+            Err(SecureStoreError::PendingTransition)
+        ));
+
+        let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+
+        assert_eq!(unchanged.statement(), identity.statement());
+        assert!(directory.path().join(JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn rejects_identity_file_with_wrong_permissions() {
+        let directory = TestDirectory::new();
+        let (_, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        fs::set_permissions(
+            directory.path().join(IDENTITY_FILE),
+            fs::Permissions::from_mode(0o640),
+        )
+        .unwrap();
+
+        assert!(matches!(
+            store.load(&CountryMapping::embedded().unwrap()),
+            Err(SecureStoreError::UnsafeFile)
+        ));
+    }
+}
+
+#[cfg(test)]
+mod path_security_tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let mut random = [0u8; 16];
+            getrandom::fill(&mut random).unwrap();
+
+            let suffix: String = random.iter().map(|b| format!("{b:02x}")).collect();
+            random.zeroize();
+
+            let path = std::env::temp_dir().join(format!("byngonet-path-test-{suffix}"));
+
+            fs::create_dir(&path).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+
+            Self(path)
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn child_process_opens_store_after_lock_release() {
+        let Ok(store_path) = std::env::var("BYNGONET_LOCK_TEST_STORE") else {
+            return;
+        };
+        let attempted = std::env::var("BYNGONET_LOCK_TEST_ATTEMPTED").unwrap();
+        let acquired = std::env::var("BYNGONET_LOCK_TEST_ACQUIRED").unwrap();
+
+        fs::write(&attempted, b"attempted").unwrap();
+
+        let store =
+            SecureIdentityStore::open(store_path, Arc::new(TestKeyProvider::default())).unwrap();
+
+        fs::write(&acquired, b"acquired").unwrap();
+        drop(store);
+    }
+
+    #[test]
+    fn separate_process_waits_for_exclusive_store_lock() {
+        use std::process::Command;
+        use std::thread;
+        use std::time::{Duration, Instant};
+
+        let directory = TestDirectory::new();
+        let first =
+            SecureIdentityStore::open(directory.0.as_path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        let attempted = directory.0.join("child-attempted");
+        let acquired = directory.0.join("child-acquired");
+
+        let executable = std::env::current_exe().unwrap();
+        let mut child = Command::new(executable)
+            .arg("--exact")
+            .arg("secure_store::path_security_tests::child_process_opens_store_after_lock_release")
+            .arg("--nocapture")
+            .env("BYNGONET_LOCK_TEST_STORE", &directory.0)
+            .env("BYNGONET_LOCK_TEST_ATTEMPTED", &attempted)
+            .env("BYNGONET_LOCK_TEST_ACQUIRED", &acquired)
+            .spawn()
+            .expect("launch child test process");
+
+        let startup_deadline = Instant::now() + Duration::from_secs(5);
+
+        while !attempted.exists() && Instant::now() < startup_deadline {
+            if let Some(status) = child.try_wait().unwrap() {
+                panic!("child test exited before attempting lock: {status}");
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        if !attempted.exists() {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("child process did not reach the lock attempt");
+        }
+
+        let observation_deadline = Instant::now() + Duration::from_millis(200);
+
+        while !acquired.exists() && Instant::now() < observation_deadline {
+            thread::sleep(Duration::from_millis(10));
+        }
+
+        let acquired_while_locked = acquired.exists();
+
+        // Release the parent process's lock so the child can continue.
+        drop(first);
+
+        let output = child
+            .wait_with_output()
+            .expect("wait for child test process");
+
+        assert!(
+            output.status.success(),
+            "child test failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            !acquired_while_locked,
+            "child process acquired the lock while the parent held it"
+        );
+        assert!(
+            acquired.exists(),
+            "child process did not acquire the lock after release"
+        );
+    }
+
+    #[test]
+    fn second_store_handle_waits_for_exclusive_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = TestDirectory::new();
+
+        let first =
+            SecureIdentityStore::open(directory.0.as_path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        let second_path = directory.0.as_path().to_path_buf();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (opened_tx, opened_rx) = mpsc::channel();
+
+        let second_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+
+            let second =
+                SecureIdentityStore::open(&second_path, Arc::new(TestKeyProvider::default()));
+
+            opened_tx.send(second.is_ok()).unwrap();
+            drop(second);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second thread did not start");
+
+        let early_result = opened_rx.recv_timeout(Duration::from_millis(150));
+
+        // Releasing the first handle must allow the second handle to acquire
+        // the same directory's exclusive lock.
+        drop(first);
+
+        let opened = opened_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second handle remained blocked after lock release");
+
+        second_thread.join().expect("second thread panicked");
+
+        assert!(
+            matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)),
+            "second handle acquired the exclusive lock while the first held it"
+        );
+        assert!(opened, "second handle failed to open the store");
+    }
+
+    #[test]
+    fn rejects_symlinked_storage_directory() {
+        let parent = TestDirectory::new();
+        let real_directory = parent.0.join("real");
+        let linked_directory = parent.0.join("linked");
+
+        fs::create_dir(&real_directory).unwrap();
+        fs::set_permissions(&real_directory, fs::Permissions::from_mode(0o700)).unwrap();
+        symlink(&real_directory, &linked_directory).unwrap();
+
+        assert!(
+            SecureIdentityStore::open(&linked_directory, Arc::new(TestKeyProvider::default()))
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_symlinked_lock_file() {
+        let directory = TestDirectory::new();
+        let external_file = directory.0.join("external-lock-target");
+
+        fs::write(&external_file, b"not a lock").unwrap();
+        fs::set_permissions(&external_file, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&external_file, directory.0.join(LOCK_FILE)).unwrap();
+
+        assert!(
+            SecureIdentityStore::open(&directory.0, Arc::new(TestKeyProvider::default())).is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_hard_linked_lock_file() {
+        let directory = TestDirectory::new();
+        let lock_path = directory.0.join(LOCK_FILE);
+        let second_link = directory.0.join("second-lock-link");
+
+        fs::write(&lock_path, b"").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::hard_link(&lock_path, &second_link).unwrap();
+
+        assert!(matches!(
+            SecureIdentityStore::open(&directory.0, Arc::new(TestKeyProvider::default())),
+            Err(SecureStoreError::UnsafeFile)
+        ));
+    }
+
+    #[test]
+    fn rejects_storage_directory_with_sticky_bit() {
+        let directory = TestDirectory::new();
+
+        fs::set_permissions(&directory.0, fs::Permissions::from_mode(0o1700)).unwrap();
+
+        assert!(matches!(
+            SecureIdentityStore::open(&directory.0, Arc::new(TestKeyProvider::default())),
+            Err(SecureStoreError::UnsafeDirectory)
+        ));
+    }
+
+    #[test]
+    fn rejects_lock_file_with_setuid_bit() {
+        let directory = TestDirectory::new();
+        let lock_path = directory.0.join(LOCK_FILE);
+
+        fs::write(&lock_path, b"").unwrap();
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o4600)).unwrap();
+
+        assert_eq!(
+            fs::metadata(&lock_path).unwrap().permissions().mode() & 0o7777,
+            0o4600,
+            "test filesystem did not preserve the setuid bit"
+        );
+
+        assert!(matches!(
+            SecureIdentityStore::open(&directory.0, Arc::new(TestKeyProvider::default())),
+            Err(SecureStoreError::UnsafeFile)
+        ));
+    }
+}
