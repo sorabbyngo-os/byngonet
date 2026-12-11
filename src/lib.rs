@@ -9,3 +9,6 @@ pub use dsoftbus::{
     IdentityStatement, InitiatorHandshake, NodeId, PersistentIdentity, ResponderHandshake,
     SecureSession, SessionError, SessionHandshake, SessionMessage, SessionOffer,
 };
+
+/// Shared local IPC framing and transport primitives.
+pub mod ipc;
