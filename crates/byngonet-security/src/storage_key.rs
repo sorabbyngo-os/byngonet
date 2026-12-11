@@ -15,7 +15,7 @@ pub const STORAGE_KEY_LENGTH: usize = 32;
 /// Errors returned by a storage-key provider.
 #[derive(Debug)]
 pub enum StorageKeyProviderError {
-    /// No storage key exists for this identity store.
+    /// No storage key exists for this protected store.
     NotFound,
 
     /// The platform key-protection service is unavailable.
@@ -57,7 +57,7 @@ impl std::fmt::Display for StorageKeyProviderError {
 
 impl std::error::Error for StorageKeyProviderError {}
 
-/// Supplies the protected symmetric key used to encrypt identity storage.
+/// Supplies the protected symmetric key used to encrypt protected storage.
 ///
 /// Implementations must ensure:
 ///

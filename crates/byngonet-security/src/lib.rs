@@ -45,4 +45,5 @@ pub use session::{
     SecureSession, SessionError as SessionCryptoError, SessionMessage, SessionOffer,
 };
 
+pub mod authority_record;
 pub mod owner_authority;

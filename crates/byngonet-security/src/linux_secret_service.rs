@@ -17,10 +17,10 @@ const PURPOSE_ATTRIBUTE: &str = "purpose";
 const APPLICATION_ID: &str = "org.sorabbyngo.byngonet";
 const KEY_PURPOSE: &str = "storage-encryption-key-v1";
 
-const ITEM_LABEL: &str = "Sorabbyngo Byngonet identity storage key";
+const ITEM_LABEL: &str = "Sorabbyngo Byngonet protected storage key";
 const CONTENT_TYPE: &str = "application/octet-stream";
 
-/// Linux Secret Service provider for one stable identity-store scope.
+/// Linux Secret Service provider for one stable protected-storage scope.
 ///
 /// The scope is supplied by the caller. It must be persisted by the
 /// application and reused across restarts. Do not derive it from a mutable
@@ -31,7 +31,7 @@ pub struct LinuxSecretServiceKeyProvider {
 }
 
 impl LinuxSecretServiceKeyProvider {
-    /// Construct a provider for a stable identity-store scope.
+    /// Construct a provider for a stable protected-storage scope.
     ///
     /// Scope values must contain 1–128 ASCII letters, digits, dots,
     /// underscores or hyphens.
@@ -45,7 +45,7 @@ impl LinuxSecretServiceKeyProvider {
                 .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         {
             return Err(StorageKeyProviderError::Backend(
-                "invalid identity-store scope".to_owned(),
+                "invalid protected-storage scope".to_owned(),
             ));
         }
 
@@ -305,6 +305,6 @@ mod tests {
     #[test]
     fn rejects_scope_with_unsupported_characters() {
         assert!(LinuxSecretServiceKeyProvider::new("../identity").is_err());
-        assert!(LinuxSecretServiceKeyProvider::new("identity store").is_err());
+        assert!(LinuxSecretServiceKeyProvider::new("protected store").is_err());
     }
 }

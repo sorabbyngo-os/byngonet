@@ -34,6 +34,8 @@ const MAX_CIPHERTEXT_LENGTH: usize = 16 * 1024 * 1024;
 pub enum StoragePurpose {
     Identity = 1,
     TransitionJournal = 2,
+    AuthorityRecord = 3,
+    AuthorityJournal = 4,
 }
 
 impl StoragePurpose {
@@ -41,6 +43,8 @@ impl StoragePurpose {
         match value {
             1 => Ok(Self::Identity),
             2 => Ok(Self::TransitionJournal),
+            3 => Ok(Self::AuthorityRecord),
+            4 => Ok(Self::AuthorityJournal),
             _ => Err(EncryptedStorageError::InvalidEnvelope),
         }
     }
@@ -385,6 +389,48 @@ mod tests {
         assert_eq!(
             encrypt(&key, StoragePurpose::Identity, &plaintext),
             Err(EncryptedStorageError::InvalidLength)
+        );
+    }
+    #[test]
+    fn encrypts_and_decrypts_authority_record() {
+        let key = test_key();
+        let plaintext = b"authority record plaintext";
+
+        let envelope = encrypt(&key, StoragePurpose::AuthorityRecord, plaintext).unwrap();
+
+        let restored = decrypt(&key, StoragePurpose::AuthorityRecord, &envelope).unwrap();
+
+        assert_eq!(&restored[..], plaintext);
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_authority_journal() {
+        let key = test_key();
+        let plaintext = b"authority journal plaintext";
+
+        let envelope = encrypt(&key, StoragePurpose::AuthorityJournal, plaintext).unwrap();
+
+        let restored = decrypt(&key, StoragePurpose::AuthorityJournal, &envelope).unwrap();
+
+        assert_eq!(&restored[..], plaintext);
+    }
+
+    #[test]
+    fn rejects_authority_record_and_journal_purpose_substitution() {
+        let key = test_key();
+
+        let record = encrypt(&key, StoragePurpose::AuthorityRecord, b"record").unwrap();
+
+        let journal = encrypt(&key, StoragePurpose::AuthorityJournal, b"journal").unwrap();
+
+        assert_eq!(
+            decrypt(&key, StoragePurpose::AuthorityJournal, &record),
+            Err(EncryptedStorageError::PurposeMismatch)
+        );
+
+        assert_eq!(
+            decrypt(&key, StoragePurpose::AuthorityRecord, &journal),
+            Err(EncryptedStorageError::PurposeMismatch)
         );
     }
 }
