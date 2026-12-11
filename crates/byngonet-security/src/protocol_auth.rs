@@ -100,7 +100,7 @@ fn handshake_transcript(
 ///
 /// The transcript binds both complete identity statements, the protocol
 /// version, both nonces, and the responder role.
-pub fn sign_handshake_response(
+pub(crate) fn sign_handshake_response(
     responder: &IdentityStatement,
     key_pair: &DeviceKeyPair,
     initiator: &IdentityStatement,
@@ -147,7 +147,7 @@ pub fn verify_handshake_response(
 }
 
 /// Sign the initiator's final handshake proof.
-pub fn sign_handshake_finish(
+pub(crate) fn sign_handshake_finish(
     initiator: &IdentityStatement,
     key_pair: &DeviceKeyPair,
     responder: &IdentityStatement,
@@ -227,7 +227,7 @@ fn session_offer_transcript(context: &SessionOfferContext<'_>) -> Vec<u8> {
 }
 
 /// Sign an ephemeral session offer addressed to an authenticated peer.
-pub fn sign_session_offer(
+pub(crate) fn sign_session_offer(
     context: &SessionOfferContext<'_>,
     key_pair: &DeviceKeyPair,
 ) -> Result<[u8; 64], ProtocolAuthError> {

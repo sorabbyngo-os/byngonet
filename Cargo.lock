@@ -225,13 +225,7 @@ name = "byngonet"
 version = "0.1.0"
 dependencies = [
  "byngonet-security",
- "chacha20poly1305",
- "ed25519-dalek",
  "getrandom 0.3.4",
- "hkdf",
- "sha2",
- "x25519-dalek",
- "zeroize",
 ]
 
 [[package]]
@@ -241,10 +235,12 @@ dependencies = [
  "chacha20poly1305",
  "ed25519-dalek",
  "getrandom 0.3.4",
+ "hkdf",
  "rustix",
  "secret-service",
  "serde_json",
  "sha2",
+ "x25519-dalek",
  "zbus",
  "zeroize",
 ]

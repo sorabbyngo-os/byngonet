@@ -102,7 +102,7 @@ pub struct IdentityTransition {
 }
 
 impl IdentityTransition {
-    pub fn create(
+    pub(crate) fn create(
         previous: &IdentityStatement,
         new: &IdentityStatement,
         key_pair: &DeviceKeyPair,

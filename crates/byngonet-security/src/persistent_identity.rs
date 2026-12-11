@@ -10,6 +10,7 @@ use crate::identity_statement::{
 use crate::identity_transition::{IdentityTransition, IdentityTransitionError};
 use crate::mapping::{Continent, CountryCode, CountryMapping, MappingError};
 use crate::node_id::{NODE_ID_BINARY_LENGTH, NodeId, NodeIdError};
+use crate::protocol_auth::{self, ProtocolAuthError, SessionOfferContext};
 
 use sha2::{Digest, Sha256};
 use std::fmt;
@@ -100,6 +101,58 @@ impl PreparedIdentityTransition {
 }
 
 impl PersistentIdentity {
+    #[cfg(test)]
+    pub(crate) const fn key_pair(&self) -> &DeviceKeyPair {
+        &self.key_pair
+    }
+
+    /// Sign a responder handshake challenge without exposing the private key.
+    pub fn sign_handshake_response(
+        &self,
+        initiator: &IdentityStatement,
+        protocol_version: u16,
+        initiator_nonce: &[u8; 32],
+        responder_nonce: &[u8; 32],
+    ) -> Result<[u8; 64], ProtocolAuthError> {
+        protocol_auth::sign_handshake_response(
+            &self.statement,
+            &self.key_pair,
+            initiator,
+            protocol_version,
+            initiator_nonce,
+            responder_nonce,
+        )
+    }
+
+    /// Sign the initiator's final handshake proof without exposing the private key.
+    pub fn sign_handshake_finish(
+        &self,
+        responder: &IdentityStatement,
+        protocol_version: u16,
+        initiator_nonce: &[u8; 32],
+        responder_nonce: &[u8; 32],
+    ) -> Result<[u8; 64], ProtocolAuthError> {
+        protocol_auth::sign_handshake_finish(
+            &self.statement,
+            &self.key_pair,
+            responder,
+            protocol_version,
+            initiator_nonce,
+            responder_nonce,
+        )
+    }
+
+    /// Sign a session offer using this identity's private key.
+    pub fn sign_session_offer(
+        &self,
+        context: &SessionOfferContext<'_>,
+    ) -> Result<[u8; 64], ProtocolAuthError> {
+        if context.sender != &self.statement {
+            return Err(ProtocolAuthError::IdentityMismatch);
+        }
+        protocol_auth::sign_session_offer(context, &self.key_pair)
+    }
+
     /// Generate a new identity in memory.
     ///
     /// This does not write to disk. Persistence is handled by the
@@ -218,7 +271,7 @@ impl PersistentIdentity {
     }
 
     /// Decode and cryptographically validate a complete identity record.
-    pub fn from_record_bytes(
+    pub(crate) fn from_record_bytes(
         input: &[u8],
         mapping: &CountryMapping,
     ) -> Result<Self, PersistentIdentityError> {
@@ -306,7 +359,7 @@ impl PersistentIdentity {
     ///
     /// The returned buffer contains the private key seed in plaintext.
     /// Its memory is zeroized automatically when the buffer is dropped.
-    pub fn to_record_bytes(&self) -> Zeroizing<Vec<u8>> {
+    pub(crate) fn to_record_bytes(&self) -> Zeroizing<Vec<u8>> {
         let mut output = Zeroizing::new(Vec::with_capacity(PERSISTENT_IDENTITY_RECORD_LENGTH));
 
         output.extend_from_slice(MAGIC);
@@ -333,9 +386,6 @@ impl PersistentIdentity {
         &self.node_id
     }
 
-    pub const fn key_pair(&self) -> &DeviceKeyPair {
-        &self.key_pair
-    }
 
     pub const fn statement(&self) -> &IdentityStatement {
         &self.statement

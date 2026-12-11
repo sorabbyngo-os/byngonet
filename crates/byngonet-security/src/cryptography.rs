@@ -47,7 +47,7 @@ impl std::fmt::Debug for KeyId {
 ///
 /// This type deliberately does not implement Clone, Serialize, or Debug.
 /// Its private key is never returned by an accessor.
-pub struct DeviceKeyPair {
+pub(crate) struct DeviceKeyPair {
     signing_key: SigningKey,
     public_key: [u8; 32],
     key_id: KeyId,
@@ -55,7 +55,7 @@ pub struct DeviceKeyPair {
 
 impl DeviceKeyPair {
     /// Generate a keypair using the operating system CSPRNG.
-    pub fn generate() -> Result<Self, getrandom::Error> {
+    pub(crate) fn generate() -> Result<Self, getrandom::Error> {
         let mut seed = Zeroizing::new([0u8; 32]);
         getrandom::fill(&mut seed[..])?;
 
@@ -75,7 +75,7 @@ impl DeviceKeyPair {
     ///
     /// Intended for controlled key-import and testing paths. Callers must
     /// protect the supplied seed and clear their own copy after use.
-    pub fn from_seed(seed: &[u8; 32]) -> Self {
+    pub(crate) fn from_seed(seed: &[u8; 32]) -> Self {
         let signing_key = SigningKey::from_bytes(seed);
         let public_key = signing_key.verifying_key().to_bytes();
         let key_id = KeyId::from_public_key(&public_key);

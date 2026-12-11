@@ -71,7 +71,11 @@ pub struct IdentityStatement {
 }
 
 impl IdentityStatement {
-    pub fn create(node_id: NodeId, key_pair: &DeviceKeyPair, issued_at_unix_ms: u64) -> Self {
+    pub(crate) fn create(
+        node_id: NodeId,
+        key_pair: &DeviceKeyPair,
+        issued_at_unix_ms: u64,
+    ) -> Self {
         let public_key = *key_pair.public_key();
         let key_id = key_pair.key_id();
 

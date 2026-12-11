@@ -5,10 +5,7 @@
 
 use byngonet_security::{
     IdentityStatement, NodeId, PersistentIdentity,
-    protocol_auth::{
-        ProtocolAuthError, sign_handshake_finish, sign_handshake_response, verify_handshake_finish,
-        verify_handshake_response,
-    },
+    protocol_auth::{ProtocolAuthError, verify_handshake_finish, verify_handshake_response},
 };
 use std::fmt;
 
@@ -172,9 +169,7 @@ impl InitiatorHandshake {
             &response.signature,
         )?;
 
-        let signature = sign_handshake_finish(
-            identity.statement(),
-            identity.key_pair(),
+        let signature = identity.sign_handshake_finish(
             &response.identity,
             PROTOCOL_VERSION,
             &self.hello.nonce,
@@ -216,9 +211,7 @@ impl ResponderHandshake {
             signature: [0u8; 64],
         };
 
-        response.signature = sign_handshake_response(
-            &response.identity,
-            identity.key_pair(),
+        response.signature = identity.sign_handshake_response(
             &hello.identity,
             PROTOCOL_VERSION,
             &hello.nonce,
@@ -328,15 +321,14 @@ mod tests {
         let (_, hello) = InitiatorHandshake::start(&alice).unwrap();
         let (bob_state, response) = ResponderHandshake::accept(&bob, hello.clone()).unwrap();
 
-        let wrong_signature = sign_handshake_finish(
-            wrong_identity.statement(),
-            wrong_identity.key_pair(),
-            &response.identity,
-            PROTOCOL_VERSION,
-            &hello.nonce,
-            &response.nonce,
-        )
-        .unwrap();
+        let wrong_signature = wrong_identity
+            .sign_handshake_finish(
+                &response.identity,
+                PROTOCOL_VERSION,
+                &hello.nonce,
+                &response.nonce,
+            )
+            .unwrap();
 
         assert!(matches!(
             bob_state.complete(HandshakeFinish {
