@@ -5,3 +5,7 @@
 //! responsibilities.
 
 pub mod framing;
+
+/// Linux Unix Domain Socket transport and peer credentials.
+#[cfg(target_os = "linux")]
+pub mod transport;
