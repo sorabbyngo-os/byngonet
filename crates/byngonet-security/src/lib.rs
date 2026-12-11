@@ -44,3 +44,5 @@ pub use secure_store::{SecureIdentityStore, SecureStoreError};
 pub use session::{
     SecureSession, SessionError as SessionCryptoError, SessionMessage, SessionOffer,
 };
+
+pub mod owner_authority;
