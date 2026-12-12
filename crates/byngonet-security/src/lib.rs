@@ -49,3 +49,5 @@ pub use session::{
 pub mod authority_record;
 pub mod authority_store;
 pub mod owner_authority;
+
+pub mod recovery_backup;
