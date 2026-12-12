@@ -28,6 +28,7 @@ pub(crate) enum RecoveryBackupFileError {
     InvalidFileName,
     InvalidBackupLength,
     AlreadyExists,
+    PublishedDurabilityUnconfirmed(std::io::Error),
 }
 
 impl std::fmt::Display for RecoveryBackupFileError {
@@ -39,6 +40,10 @@ impl std::fmt::Display for RecoveryBackupFileError {
             Self::InvalidFileName => write!(f, "recovery backup filename is invalid"),
             Self::InvalidBackupLength => write!(f, "recovery backup has an invalid length"),
             Self::AlreadyExists => write!(f, "recovery backup destination already exists"),
+            Self::PublishedDurabilityUnconfirmed(error) => write!(
+                f,
+                "recovery backup was published, but directory durability could not be confirmed: {error}"
+            ),
         }
     }
 }
@@ -153,6 +158,22 @@ fn write_temporary_to(
     target_name: &str,
     bytes: &[u8],
 ) -> Result<(), RecoveryBackupFileError> {
+    write_temporary_to_with_directory_sync(
+        directory,
+        temporary_name,
+        target_name,
+        bytes,
+        |directory| fsync(directory.as_fd()),
+    )
+}
+
+fn write_temporary_to_with_directory_sync(
+    directory: &File,
+    temporary_name: &str,
+    target_name: &str,
+    bytes: &[u8],
+    sync_directory: impl FnOnce(&File) -> Result<(), rustix::io::Errno>,
+) -> Result<(), RecoveryBackupFileError> {
     let fd = openat(
         directory.as_fd(),
         temporary_name,
@@ -184,7 +205,10 @@ fn write_temporary_to(
             }
         })?;
 
-        fsync(directory.as_fd())?;
+        sync_directory(directory).map_err(|error| {
+            RecoveryBackupFileError::PublishedDurabilityUnconfirmed(std::io::Error::from(error))
+        })?;
+
         Ok(())
     })();
 
@@ -261,6 +285,36 @@ mod tests {
 
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0], "owner-recovery.byngrec");
+    }
+
+    #[test]
+    fn reports_published_file_when_directory_sync_fails() {
+        let directory = TestDirectory::new();
+        let backup = test_backup();
+
+        let result = write_temporary_to_with_directory_sync(
+            &File::open(directory.path()).unwrap(),
+            ".byngonet-recovery-test-temp",
+            "published.byngrec",
+            backup.as_slice(),
+            |_| Err(rustix::io::Errno::IO),
+        );
+
+        assert!(matches!(
+            result,
+            Err(RecoveryBackupFileError::PublishedDurabilityUnconfirmed(_))
+        ));
+
+        let published = directory.path().join("published.byngrec");
+        assert_eq!(fs::read(&published).unwrap(), backup.as_slice());
+
+        let entries: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0], "published.byngrec");
     }
 
     #[test]
