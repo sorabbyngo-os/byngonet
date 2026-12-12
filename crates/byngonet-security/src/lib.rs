@@ -51,3 +51,5 @@ pub mod authority_store;
 pub mod owner_authority;
 
 pub mod recovery_backup;
+
+mod recovery_backup_file;

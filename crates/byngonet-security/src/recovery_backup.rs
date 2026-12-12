@@ -37,7 +37,7 @@ const MAX_PASSPHRASE_LENGTH: usize = 1024;
 const FIXED_HEADER_LENGTH: usize = 8 + 2 + 1 + 1 + 4 + 4 + 4 + SALT_LENGTH + NONCE_LENGTH + 4 + 4;
 
 const HEADER_LENGTH: usize = FIXED_HEADER_LENGTH + AUTHORITY_GENESIS_LENGTH;
-const BACKUP_LENGTH: usize = HEADER_LENGTH + CIPHERTEXT_LENGTH;
+pub(crate) const BACKUP_LENGTH: usize = HEADER_LENGTH + CIPHERTEXT_LENGTH;
 
 /// Errors returned by recovery-backup creation and verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -295,21 +295,21 @@ pub fn verify_backup(
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
         .map_err(|_| RecoveryBackupError::EncryptionFailure)?;
 
-    let plaintext = cipher
-        .decrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: ciphertext,
-                aad: &input[..header_end],
-            },
-        )
-        .map_err(|_| RecoveryBackupError::AuthenticationFailed)?;
+    let plaintext = Zeroizing::new(
+        cipher
+            .decrypt(
+                XNonce::from_slice(&nonce),
+                Payload {
+                    msg: ciphertext,
+                    aad: &input[..header_end],
+                },
+            )
+            .map_err(|_| RecoveryBackupError::AuthenticationFailed)?,
+    );
 
     if plaintext.len() != SEED_LENGTH {
         return Err(RecoveryBackupError::InvalidLength);
     }
-
-    let plaintext = Zeroizing::new(plaintext);
     let mut seed = Zeroizing::new([0u8; SEED_LENGTH]);
     seed.copy_from_slice(&plaintext);
 
@@ -414,6 +414,70 @@ mod tests {
         assert_eq!(
             verify_backup(&encoded, passphrase()).err(),
             Some(RecoveryBackupError::UnsupportedKdf)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_format_version() {
+        let mut encoded = backup();
+        encoded[9] ^= 0x01;
+        assert_eq!(
+            verify_backup(&encoded, passphrase()).err(),
+            Some(RecoveryBackupError::UnsupportedVersion)
+        );
+    }
+
+    #[test]
+    fn rejects_unsupported_cipher() {
+        let mut encoded = backup();
+        encoded[11] = 0xFF;
+        assert_eq!(
+            verify_backup(&encoded, passphrase()).err(),
+            Some(RecoveryBackupError::UnsupportedCipher)
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_salt() {
+        let mut encoded = backup();
+        encoded[24] ^= 0x01;
+        assert_eq!(
+            verify_backup(&encoded, passphrase()).err(),
+            Some(RecoveryBackupError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_nonce() {
+        let mut encoded = backup();
+        encoded[40] ^= 0x01;
+        assert_eq!(
+            verify_backup(&encoded, passphrase()).err(),
+            Some(RecoveryBackupError::AuthenticationFailed)
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_genesis_signature() {
+        let mut encoded = backup();
+        let signature_start = 68 + AUTHORITY_GENESIS_LENGTH - 64;
+        encoded[signature_start] ^= 0x01;
+        assert_eq!(
+            verify_backup(&encoded, passphrase()).err(),
+            Some(RecoveryBackupError::InvalidGenesis(
+                OwnerAuthorityError::InvalidSignature
+            ))
+        );
+    }
+
+    #[test]
+    fn rejects_tampered_ciphertext_length() {
+        let mut encoded = backup();
+        let length_offset = 68 + AUTHORITY_GENESIS_LENGTH;
+        encoded[length_offset + 3] ^= 0x01;
+        assert_eq!(
+            verify_backup(&encoded, passphrase()).err(),
+            Some(RecoveryBackupError::InvalidLength)
         );
     }
 
