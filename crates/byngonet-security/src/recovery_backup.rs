@@ -7,7 +7,7 @@
 use std::fmt;
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use chacha20poly1305::aead::{Aead, AeadInPlace, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use zeroize::Zeroizing;
 
@@ -193,14 +193,13 @@ pub(crate) fn create_backup(
     let cipher = XChaCha20Poly1305::new_from_slice(&key[..])
         .map_err(|_| RecoveryBackupError::EncryptionFailure)?;
 
-    let encrypted = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: &seed[..],
-                aad: &header,
-            },
-        )
+    // Keep the plaintext seed inside a zeroizing buffer throughout
+    // encryption, including if the AEAD operation fails.
+    let mut encrypted = Zeroizing::new(Vec::with_capacity(CIPHERTEXT_LENGTH));
+    encrypted.extend_from_slice(&seed[..]);
+
+    cipher
+        .encrypt_in_place(XNonce::from_slice(&nonce), &header, &mut *encrypted)
         .map_err(|_| RecoveryBackupError::EncryptionFailure)?;
 
     if encrypted.len() != CIPHERTEXT_LENGTH {
