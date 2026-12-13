@@ -27,6 +27,20 @@ const ENVELOPE_TAG_LENGTH: usize = 16;
 const AUTHORITY_ENVELOPE_LENGTH: usize =
     ENVELOPE_HEADER_LENGTH + AUTHORITY_RECORD_LENGTH + ENVELOPE_TAG_LENGTH;
 
+fn read_authority_envelope<R: Read>(reader: R) -> Result<Vec<u8>, AuthorityStoreError> {
+    let mut envelope = Vec::with_capacity(AUTHORITY_ENVELOPE_LENGTH + 1);
+
+    reader
+        .take((AUTHORITY_ENVELOPE_LENGTH + 1) as u64)
+        .read_to_end(&mut envelope)?;
+
+    if envelope.len() != AUTHORITY_ENVELOPE_LENGTH {
+        return Err(AuthorityStoreError::InvalidRecordLength);
+    }
+
+    Ok(envelope)
+}
+
 #[derive(Debug)]
 pub enum AuthorityStoreError {
     Io(std::io::Error),
@@ -36,6 +50,7 @@ pub enum AuthorityStoreError {
     RecordNotFound,
     AlreadyExists,
     InvalidRecordLength,
+    PublishedDurabilityUnconfirmed(std::io::Error),
     StorageKeyProvider(StorageKeyProviderError),
     EncryptedStorage(EncryptedStorageError),
     AuthorityRecord(AuthorityRecordError),
@@ -52,6 +67,10 @@ impl std::fmt::Display for AuthorityStoreError {
             Self::RecordNotFound => write!(f, "owner authority record was not found"),
             Self::AlreadyExists => write!(f, "owner authority has already been established"),
             Self::InvalidRecordLength => write!(f, "authority record file has an invalid length"),
+            Self::PublishedDurabilityUnconfirmed(error) => write!(
+                f,
+                "authority record was published, but directory durability could not be confirmed: {error}"
+            ),
             Self::StorageKeyProvider(error) => {
                 write!(f, "authority storage key operation failed: {error}")
             }
@@ -223,13 +242,7 @@ impl AuthorityStore {
             return Err(AuthorityStoreError::InvalidRecordLength);
         }
 
-        let mut envelope = Vec::with_capacity(AUTHORITY_ENVELOPE_LENGTH);
-        let mut reader = file;
-        reader.read_to_end(&mut envelope)?;
-
-        if envelope.len() != AUTHORITY_ENVELOPE_LENGTH {
-            return Err(AuthorityStoreError::InvalidRecordLength);
-        }
+        let envelope = read_authority_envelope(file)?;
 
         let storage_key = self.key_provider.load_key()?;
 
@@ -341,6 +354,21 @@ impl AuthorityStore {
         target_name: &str,
         bytes: &[u8],
     ) -> Result<(), AuthorityStoreError> {
+        self.write_temporary_to_with_directory_sync(
+            temporary_name,
+            target_name,
+            bytes,
+            |directory| fsync(directory.as_fd()),
+        )
+    }
+
+    fn write_temporary_to_with_directory_sync(
+        &self,
+        temporary_name: &str,
+        target_name: &str,
+        bytes: &[u8],
+        sync_directory: impl FnOnce(&File) -> Result<(), rustix::io::Errno>,
+    ) -> Result<(), AuthorityStoreError> {
         let fd = openat(
             self.directory.as_fd(),
             temporary_name,
@@ -372,7 +400,10 @@ impl AuthorityStore {
                 }
             })?;
 
-            fsync(self.directory.as_fd())?;
+            sync_directory(&self.directory).map_err(|error| {
+                AuthorityStoreError::PublishedDurabilityUnconfirmed(std::io::Error::from(error))
+            })?;
+
             Ok(())
         })();
 
@@ -495,6 +526,24 @@ mod tests {
     }
 
     #[test]
+    fn bounded_reader_rejects_short_input() {
+        let input = vec![0u8; AUTHORITY_ENVELOPE_LENGTH - 1];
+
+        assert!(matches!(
+            read_authority_envelope(std::io::Cursor::new(input)),
+            Err(AuthorityStoreError::InvalidRecordLength)
+        ));
+    }
+
+    #[test]
+    fn bounded_reader_rejects_input_longer_than_envelope() {
+        assert!(matches!(
+            read_authority_envelope(std::io::repeat(0)),
+            Err(AuthorityStoreError::InvalidRecordLength)
+        ));
+    }
+
+    #[test]
     fn opening_store_creates_only_lock_file_and_does_not_call_provider() {
         let directory = TestDirectory::new();
         let provider = provider();
@@ -507,6 +556,40 @@ mod tests {
         assert!(!directory.path().join(AUTHORITY_FILE).exists());
 
         drop(store);
+    }
+
+    #[test]
+    fn reports_published_record_when_directory_sync_fails() {
+        let directory = TestDirectory::new();
+        let store = open_store(&directory, provider());
+        let temporary_name = ".authority.tmp-durability-test";
+        let target_name = AUTHORITY_FILE;
+        let bytes = b"published authority record";
+
+        let result = store.write_temporary_to_with_directory_sync(
+            temporary_name,
+            target_name,
+            bytes,
+            |_| Err(rustix::io::Errno::IO),
+        );
+
+        assert!(matches!(
+            result,
+            Err(AuthorityStoreError::PublishedDurabilityUnconfirmed(_))
+        ));
+
+        let published = directory.path().join(target_name);
+        assert_eq!(fs::read(&published).unwrap(), bytes);
+        assert!(!directory.path().join(temporary_name).exists());
+
+        let entries: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|name| name == LOCK_FILE));
+        assert!(entries.iter().any(|name| name == AUTHORITY_FILE));
     }
 
     #[test]
