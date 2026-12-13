@@ -12,3 +12,7 @@ pub use dsoftbus::{
 
 /// Shared local IPC framing and transport primitives.
 pub mod ipc;
+
+/// Linux-only startup bootstrap for existing protected stores.
+#[cfg(target_os = "linux")]
+pub mod bootstrap;
