@@ -16,5 +16,8 @@ byngonet-security = { path = "crates/byngonet-security" }
 [dependencies.getrandom]
 version = "0.3"
 
+[dev-dependencies]
+zeroize = "1.8"
+
 [target.'cfg(target_os = "linux")'.dependencies]
 rustix = { version = "1.1", features = ["net", "fs", "process"] }

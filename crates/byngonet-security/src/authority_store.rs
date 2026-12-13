@@ -544,6 +544,50 @@ mod tests {
     }
 
     #[test]
+    fn second_store_handle_waits_for_exclusive_lock() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let directory = TestDirectory::new();
+        let first = open_store(&directory, provider());
+
+        let second_path = directory.path().to_path_buf();
+        let (started_tx, started_rx) = mpsc::channel();
+        let (opened_tx, opened_rx) = mpsc::channel();
+
+        let second_thread = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+
+            let second = AuthorityStore::open(&second_path, provider());
+
+            opened_tx.send(second.is_ok()).unwrap();
+            drop(second);
+        });
+
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second thread did not start");
+
+        let early_result = opened_rx.recv_timeout(Duration::from_millis(150));
+
+        // Releasing the first handle must allow the second handle to acquire
+        // the same directory's exclusive lock.
+        drop(first);
+
+        let opened = opened_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second handle remained blocked after lock release");
+
+        second_thread.join().expect("second thread panicked");
+
+        assert!(
+            matches!(early_result, Err(mpsc::RecvTimeoutError::Timeout)),
+            "second handle acquired the exclusive lock while the first held it"
+        );
+        assert!(opened, "second handle failed to open the authority store");
+    }
+
+    #[test]
     fn opening_store_creates_only_lock_file_and_does_not_call_provider() {
         let directory = TestDirectory::new();
         let provider = provider();
