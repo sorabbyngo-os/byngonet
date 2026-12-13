@@ -112,10 +112,6 @@ impl SigningCredential {
         }
     }
 
-    fn public_key(&self) -> &[u8; PUBLIC_KEY_LENGTH] {
-        &self.public_key
-    }
-
     fn sign(&self, message: &[u8]) -> [u8; SIGNATURE_LENGTH] {
         self.signing_key.sign(message).to_bytes()
     }
