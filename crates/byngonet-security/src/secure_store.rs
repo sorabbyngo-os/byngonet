@@ -40,6 +40,8 @@ const MAX_ENCRYPTED_FILE_LENGTH: usize = 16 * 1024 * 1024 + ENCRYPTED_ENVELOPE_H
 #[derive(Debug)]
 pub enum SecureStoreError {
     Io(std::io::Error),
+    PublishedDurabilityUnconfirmed(std::io::Error),
+    RemovalDurabilityUnconfirmed(std::io::Error),
     UnsafeDirectory,
     UnsafeFile,
     InvalidRecord(PersistentIdentityError),
@@ -56,6 +58,14 @@ impl std::fmt::Display for SecureStoreError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Io(e) => write!(f, "identity storage I/O error: {e}"),
+            Self::PublishedDurabilityUnconfirmed(e) => write!(
+                f,
+                "identity storage target was published, but directory durability is unconfirmed: {e}"
+            ),
+            Self::RemovalDurabilityUnconfirmed(e) => write!(
+                f,
+                "identity journal was removed, but directory durability is unconfirmed: {e}"
+            ),
             Self::UnsafeDirectory => write!(f, "identity storage directory is unsafe"),
             Self::UnsafeFile => write!(f, "identity storage file is unsafe"),
             Self::InvalidRecord(e) => write!(f, "invalid identity record: {e}"),
@@ -396,13 +406,23 @@ impl SecureIdentityStore {
     }
 
     fn remove_journal(&self) -> Result<(), SecureStoreError> {
+        self.remove_journal_with_directory_sync(|directory| fsync(directory))
+    }
+
+    fn remove_journal_with_directory_sync(
+        &self,
+        sync_directory: impl FnOnce(&File) -> Result<(), rustix::io::Errno>,
+    ) -> Result<(), SecureStoreError> {
         unlinkat(
             self.directory.as_fd(),
             JOURNAL_FILE,
             rustix::fs::AtFlags::empty(),
         )?;
 
-        fsync(self.directory.as_fd())?;
+        sync_directory(&self.directory).map_err(|error| {
+            SecureStoreError::RemovalDurabilityUnconfirmed(std::io::Error::from(error))
+        })?;
+
         Ok(())
     }
 
@@ -557,6 +577,23 @@ impl SecureIdentityStore {
         rename_flags: RenameFlags,
         bytes: &[u8],
     ) -> Result<(), SecureStoreError> {
+        self.write_temporary_to_with_directory_sync(
+            temporary_name,
+            target_name,
+            rename_flags,
+            bytes,
+            |directory| fsync(directory),
+        )
+    }
+
+    fn write_temporary_to_with_directory_sync(
+        &self,
+        temporary_name: &str,
+        target_name: &str,
+        rename_flags: RenameFlags,
+        bytes: &[u8],
+        sync_directory: impl FnOnce(&File) -> Result<(), rustix::io::Errno>,
+    ) -> Result<(), SecureStoreError> {
         let fd: OwnedFd = openat(
             self.directory.as_fd(),
             temporary_name,
@@ -572,28 +609,40 @@ impl SecureIdentityStore {
             let mut writer = &file;
             writer.write_all(bytes)?;
             file.sync_all()?;
-
-            renameat_with(
-                self.directory.as_fd(),
-                temporary_name,
-                self.directory.as_fd(),
-                target_name,
-                rename_flags,
-            )?;
-
-            fsync(self.directory.as_fd())?;
             Ok(())
         })();
 
-        if write_result.is_err() {
+        if let Err(error) = write_result {
             let _ = unlinkat(
                 self.directory.as_fd(),
                 temporary_name,
                 rustix::fs::AtFlags::empty(),
             );
+            return Err(error);
         }
 
-        write_result
+        if let Err(error) = renameat_with(
+            self.directory.as_fd(),
+            temporary_name,
+            self.directory.as_fd(),
+            target_name,
+            rename_flags,
+        ) {
+            let _ = unlinkat(
+                self.directory.as_fd(),
+                temporary_name,
+                rustix::fs::AtFlags::empty(),
+            );
+            return Err(SecureStoreError::from(error));
+        }
+
+        // Rename has succeeded. Do not remove the published target if the
+        // following directory synchronization fails.
+        sync_directory(&self.directory).map_err(|error| {
+            SecureStoreError::PublishedDurabilityUnconfirmed(std::io::Error::from(error))
+        })?;
+
+        Ok(())
     }
 }
 
@@ -904,6 +953,62 @@ mod tests {
                 .expect("generate identity");
 
         (mapping, identity)
+    }
+
+    #[test]
+    fn reports_published_target_when_directory_sync_fails() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .expect("open store");
+
+        let temporary_name = SecureIdentityStore::random_temporary_name("test-publish").unwrap();
+        let target_name = "published-test-record";
+
+        let result = store.write_temporary_to_with_directory_sync(
+            &temporary_name,
+            target_name,
+            RenameFlags::NOREPLACE,
+            b"published contents",
+            |_| Err(rustix::io::Errno::IO),
+        );
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::PublishedDurabilityUnconfirmed(_))
+        ));
+
+        assert_eq!(
+            fs::read(directory.path().join(target_name)).unwrap(),
+            b"published contents"
+        );
+        assert!(
+            !directory.path().join(&temporary_name).exists(),
+            "temporary name should have been consumed by rename"
+        );
+    }
+
+    #[test]
+    fn reports_removed_journal_when_directory_sync_fails() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .expect("open store");
+
+        let journal_path = directory.path().join(JOURNAL_FILE);
+        fs::write(&journal_path, b"journal contents").unwrap();
+        fs::set_permissions(&journal_path, fs::Permissions::from_mode(FILE_MODE)).unwrap();
+
+        let result = store.remove_journal_with_directory_sync(|_| Err(rustix::io::Errno::IO));
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::RemovalDurabilityUnconfirmed(_))
+        ));
+        assert!(
+            !journal_path.exists(),
+            "journal unlink should have happened before directory sync"
+        );
     }
 
     #[test]

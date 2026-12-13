@@ -386,7 +386,6 @@ impl PersistentIdentity {
         &self.node_id
     }
 
-
     pub const fn statement(&self) -> &IdentityStatement {
         &self.statement
     }

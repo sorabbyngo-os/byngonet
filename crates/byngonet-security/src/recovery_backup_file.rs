@@ -5,12 +5,11 @@
 
 use std::fs::File;
 use std::io::Write;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, AsRawFd};
 use std::path::Path;
 
 use rustix::fs::{
-    CWD, FileType, Mode, OFlags, RenameFlags, ResolveFlags, fstat, fsync, openat, openat2,
-    renameat_with, unlinkat,
+    AtFlags, CWD, FileType, Mode, OFlags, ResolveFlags, fstat, fsync, linkat, openat, openat2,
 };
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
@@ -36,7 +35,7 @@ impl std::fmt::Display for RecoveryBackupFileError {
         match self {
             Self::Io(error) => write!(f, "recovery backup file I/O error: {error}"),
             Self::UnsafeDirectory => write!(f, "recovery backup directory is unsafe"),
-            Self::UnsafeFile => write!(f, "recovery backup temporary file is unsafe"),
+            Self::UnsafeFile => write!(f, "recovery backup anonymous file is unsafe"),
             Self::InvalidFileName => write!(f, "recovery backup filename is invalid"),
             Self::InvalidBackupLength => write!(f, "recovery backup has an invalid length"),
             Self::AlreadyExists => write!(f, "recovery backup destination already exists"),
@@ -89,8 +88,7 @@ pub(crate) fn write_backup_file(
     let directory = File::from(directory_fd);
     validate_directory(&directory)?;
 
-    let temporary_name = random_temporary_name()?;
-    write_temporary_to(&directory, &temporary_name, file_name, backup.as_slice())
+    write_anonymous_to(&directory, file_name, backup.as_slice())
 }
 
 fn validate_file_name(file_name: &str) -> Result<(), RecoveryBackupFileError> {
@@ -121,14 +119,14 @@ fn validate_directory(directory: &File) -> Result<(), RecoveryBackupFileError> {
     Ok(())
 }
 
-fn validate_temporary_file(file: &File) -> Result<(), RecoveryBackupFileError> {
+fn validate_anonymous_file(file: &File) -> Result<(), RecoveryBackupFileError> {
     let stat = fstat(file.as_fd())?;
     let mode = stat.st_mode as u32;
 
     if !FileType::from_raw_mode(stat.st_mode).is_file()
         || stat.st_uid != geteuid().as_raw()
         || (mode & 0o7777) != FILE_MODE
-        || stat.st_nlink != 1
+        || stat.st_nlink != 0
     {
         return Err(RecoveryBackupFileError::UnsafeFile);
     }
@@ -136,91 +134,58 @@ fn validate_temporary_file(file: &File) -> Result<(), RecoveryBackupFileError> {
     Ok(())
 }
 
-fn random_temporary_name() -> Result<String, RecoveryBackupFileError> {
-    let mut random = [0u8; 16];
-
-    if let Err(error) = getrandom::fill(&mut random) {
-        random.fill(0);
-        return Err(RecoveryBackupFileError::Io(std::io::Error::other(
-            error.to_string(),
-        )));
-    }
-
-    let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
-    random.fill(0);
-
-    Ok(format!(".byngonet-recovery-tmp-{suffix}"))
-}
-
-fn write_temporary_to(
+fn write_anonymous_to(
     directory: &File,
-    temporary_name: &str,
     target_name: &str,
     bytes: &[u8],
 ) -> Result<(), RecoveryBackupFileError> {
-    write_temporary_to_with_directory_sync(
-        directory,
-        temporary_name,
-        target_name,
-        bytes,
-        |directory| fsync(directory.as_fd()),
-    )
+    write_anonymous_to_with_directory_sync(directory, target_name, bytes, |directory| {
+        fsync(directory.as_fd())
+    })
 }
 
-fn write_temporary_to_with_directory_sync(
+fn write_anonymous_to_with_directory_sync(
     directory: &File,
-    temporary_name: &str,
     target_name: &str,
     bytes: &[u8],
     sync_directory: impl FnOnce(&File) -> Result<(), rustix::io::Errno>,
 ) -> Result<(), RecoveryBackupFileError> {
     let fd = openat(
         directory.as_fd(),
-        temporary_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        ".",
+        OFlags::TMPFILE | OFlags::WRONLY | OFlags::CLOEXEC,
         Mode::from_bits_truncate(FILE_MODE),
     )?;
 
     let file = File::from(fd);
+    validate_anonymous_file(&file)?;
 
-    let write_result = (|| -> Result<(), RecoveryBackupFileError> {
-        validate_temporary_file(&file)?;
+    let mut writer = &file;
+    writer.write_all(bytes)?;
+    file.sync_all()?;
 
-        let mut writer = &file;
-        writer.write_all(bytes)?;
-        file.sync_all()?;
+    let proc_path = format!("/proc/self/fd/{}", file.as_raw_fd());
 
-        renameat_with(
-            directory.as_fd(),
-            temporary_name,
-            directory.as_fd(),
-            target_name,
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(|error| {
-            if error == rustix::io::Errno::EXIST {
-                RecoveryBackupFileError::AlreadyExists
-            } else {
-                RecoveryBackupFileError::from(error)
-            }
-        })?;
+    linkat(
+        CWD,
+        proc_path.as_str(),
+        directory.as_fd(),
+        target_name,
+        AtFlags::SYMLINK_FOLLOW,
+    )
+    .map_err(|error| {
+        if error == rustix::io::Errno::EXIST {
+            RecoveryBackupFileError::AlreadyExists
+        } else {
+            RecoveryBackupFileError::from(error)
+        }
+    })?;
 
-        sync_directory(directory).map_err(|error| {
-            RecoveryBackupFileError::PublishedDurabilityUnconfirmed(std::io::Error::from(error))
-        })?;
+    sync_directory(directory).map_err(|error| {
+        RecoveryBackupFileError::PublishedDurabilityUnconfirmed(std::io::Error::from(error))
+    })?;
 
-        Ok(())
-    })();
-
-    if write_result.is_err() {
-        let _ = unlinkat(
-            directory.as_fd(),
-            temporary_name,
-            rustix::fs::AtFlags::empty(),
-        );
-    }
-
-    write_result
+    Ok(())
 }
 
 #[cfg(test)]
@@ -292,9 +257,8 @@ mod tests {
         let directory = TestDirectory::new();
         let backup = test_backup();
 
-        let result = write_temporary_to_with_directory_sync(
+        let result = write_anonymous_to_with_directory_sync(
             &File::open(directory.path()).unwrap(),
-            ".byngonet-recovery-test-temp",
             "published.byngrec",
             backup.as_slice(),
             |_| Err(rustix::io::Errno::IO),
@@ -330,6 +294,38 @@ mod tests {
         ));
 
         assert_eq!(fs::read(target).unwrap(), b"original");
+    }
+
+    #[test]
+    fn refuses_to_replace_or_follow_symlink_destination() {
+        let directory = TestDirectory::new();
+        let original = directory.path().join("original.byngrec");
+        let target = directory.path().join("owner-recovery.byngrec");
+
+        fs::write(&original, b"original content").unwrap();
+        symlink(&original, &target).unwrap();
+
+        let backup = test_backup();
+
+        assert!(matches!(
+            write_backup_file(directory.path(), "owner-recovery.byngrec", &backup),
+            Err(RecoveryBackupFileError::AlreadyExists)
+        ));
+
+        assert!(
+            fs::symlink_metadata(&target)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read(&original).unwrap(), b"original content");
+
+        let entries: Vec<_> = fs::read_dir(directory.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect();
+
+        assert_eq!(entries.len(), 2);
     }
 
     #[test]
