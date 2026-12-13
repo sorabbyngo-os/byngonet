@@ -278,8 +278,16 @@ impl AuthorityGenesis {
         let authority_key = VerifyingKey::from_bytes(&self.authority_public_key)
             .map_err(|_| OwnerAuthorityError::InvalidAuthorityPublicKey)?;
 
-        VerifyingKey::from_bytes(&self.recovery_public_key)
+        if authority_key.is_weak() {
+            return Err(OwnerAuthorityError::InvalidAuthorityPublicKey);
+        }
+
+        let recovery_key = VerifyingKey::from_bytes(&self.recovery_public_key)
             .map_err(|_| OwnerAuthorityError::InvalidRecoveryPublicKey)?;
+
+        if recovery_key.is_weak() {
+            return Err(OwnerAuthorityError::InvalidRecoveryPublicKey);
+        }
 
         let signature = Signature::from_bytes(&self.signature);
 
@@ -393,6 +401,42 @@ mod tests {
         assert!(genesis.verify().is_ok());
         assert_eq!(genesis.authority_public_key(), authority.public_key());
         assert_eq!(genesis.recovery_public_key(), recovery.public_key());
+    }
+
+    #[test]
+    fn rejects_weak_authority_public_key() {
+        let (authority, recovery) = credentials();
+
+        let mut genesis = AuthorityGenesis::create(&authority, &recovery, 1_800_000_000_000);
+
+        let mut weak_key = [0u8; PUBLIC_KEY_LENGTH];
+        weak_key[0] = 1;
+
+        genesis.authority_public_key = weak_key;
+        genesis.authority_id = AuthorityId::from_genesis_public_key(&weak_key);
+
+        assert_eq!(
+            genesis.verify(),
+            Err(OwnerAuthorityError::InvalidAuthorityPublicKey)
+        );
+    }
+
+    #[test]
+    fn rejects_weak_recovery_public_key() {
+        let (authority, recovery) = credentials();
+
+        let mut genesis = AuthorityGenesis::create(&authority, &recovery, 1_800_000_000_000);
+
+        let mut weak_key = [0u8; PUBLIC_KEY_LENGTH];
+        weak_key[0] = 1;
+
+        genesis.recovery_public_key = weak_key;
+        genesis.signature = authority.sign(&genesis.signing_bytes());
+
+        assert_eq!(
+            genesis.verify(),
+            Err(OwnerAuthorityError::InvalidRecoveryPublicKey)
+        );
     }
 
     #[test]
