@@ -30,10 +30,32 @@ pub struct BootstrapConfig {
 
 /// Successfully loaded stores and their authenticated records.
 pub struct ReadyStores {
-    pub identity_store: SecureIdentityStore,
-    pub authority_store: AuthorityStore,
-    pub identity: PersistentIdentity,
-    pub authority: AuthorityRecord,
+    identity_store: SecureIdentityStore,
+    authority_store: AuthorityStore,
+    identity: PersistentIdentity,
+    authority: AuthorityRecord,
+}
+
+impl ReadyStores {
+    /// Returns the identity store while retaining ownership of its lock.
+    pub fn identity_store(&self) -> &SecureIdentityStore {
+        &self.identity_store
+    }
+
+    /// Returns the authority store while retaining ownership of its lock.
+    pub fn authority_store(&self) -> &AuthorityStore {
+        &self.authority_store
+    }
+
+    /// Returns the authenticated persistent identity.
+    pub fn identity(&self) -> &PersistentIdentity {
+        &self.identity
+    }
+
+    /// Returns the authenticated authority record.
+    pub fn authority(&self) -> &AuthorityRecord {
+        &self.authority
+    }
 }
 
 /// Result of opening the existing security stores.
@@ -322,10 +344,15 @@ mod tests {
             .open(path)
             .expect("open store lock file");
 
-        assert!(
-            flock(&file, FlockOperation::NonBlockingLockExclusive).is_err(),
-            "store lock should remain held while ReadyStores is alive"
-        );
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Err(error) if error == rustix::io::Errno::WOULDBLOCK => {}
+            Err(error) => {
+                panic!("unexpected error while verifying store lock contention: {error}")
+            }
+            Ok(()) => {
+                panic!("store lock should remain held while ReadyStores is alive")
+            }
+        }
     }
 
     use byngonet_security::{Continent, STORAGE_KEY_LENGTH};
