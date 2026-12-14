@@ -8,10 +8,15 @@
 pub mod cryptography;
 pub mod encrypted_storage;
 pub mod identity_statement;
+pub mod identity_statement_v2;
+pub mod identity_continuity;
 pub mod identity_transition;
 pub mod mapping;
 pub mod node_id;
+pub mod node_id_v2;
+pub mod identity_migration;
 pub mod persistent_identity;
+pub mod persistent_identity_v2;
 pub mod protocol_auth;
 pub mod session;
 pub mod storage_key;
@@ -26,12 +31,24 @@ pub use encrypted_storage::{
 pub use identity_statement::{
     IDENTITY_STATEMENT_LENGTH, IdentityStatement, IdentityStatementError,
 };
+pub use identity_continuity::{
+    IdentityContinuityProofV1ToV2,
+    IdentityContinuityProofError,
+    IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH,
+};
+
+pub use identity_statement_v2::{
+    IDENTITY_STATEMENT_V2_LENGTH, IdentityStatementV2, IdentityStatementV2Error,
+};
 pub use identity_transition::{
     IDENTITY_TRANSITION_LENGTH, IdentityTransition, IdentityTransitionError, TransitionReason,
 };
 pub use mapping::{Continent, CountryCode, CountryMapping, MappingError};
 pub use node_id::{NodeId, NodeIdError};
+pub use node_id_v2::{NodeIdV2, NodeIdV2Error};
+pub use persistent_identity_v2::{PERSISTENT_IDENTITY_V2_RECORD_LENGTH, PersistentIdentityV2, PersistentIdentityV2Error};
 
+pub use identity_migration::{IdentityMigrationError, IdentityMigrationV1ToV2};
 pub use persistent_identity::{
     PERSISTENT_IDENTITY_RECORD_LENGTH, PersistentIdentity, PersistentIdentityError,
     PreparedIdentityTransition,

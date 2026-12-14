@@ -4,6 +4,14 @@
 //! atomic writes, and directory handling are implemented separately.
 
 use crate::cryptography::DeviceKeyPair;
+use crate::identity_continuity::IdentityContinuityProofV1ToV2;
+use crate::identity_migration::{
+    IdentityMigrationError,
+    IdentityMigrationV1ToV2,
+};
+use crate::identity_statement_v2::IdentityStatementV2;
+use crate::node_id_v2::NodeIdV2;
+use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::identity_statement::{
     IDENTITY_STATEMENT_LENGTH, IdentityStatement, IdentityStatementError,
 };
@@ -176,6 +184,67 @@ impl PersistentIdentity {
             key_pair,
             statement,
         })
+    }
+
+    /// Consume this V1 identity and migrate it to a geography-independent V2 identity.
+    ///
+    /// The existing device keypair is moved into the V2 identity. A fresh
+    /// NodeIdV2 is generated, and a signed continuity proof binds the complete
+    /// V1 and V2 identity statements.
+    ///
+    /// This operation only constructs the migration in memory. It does not
+    /// modify persistent storage or delete historical V1 records.
+    pub fn migrate_to_v2(
+        self,
+        issued_at_unix_ms: u64,
+    ) -> Result<IdentityMigrationV1ToV2, IdentityMigrationError> {
+        let Self {
+            node_id,
+            key_pair,
+            statement,
+        } = self;
+
+        statement
+            .verify()
+            .map_err(|_| IdentityMigrationError::InvalidSourceStatement)?;
+
+        if statement.node_id() != &node_id
+            || statement.public_key() != key_pair.public_key()
+            || statement.key_id() != key_pair.key_id()
+        {
+            return Err(IdentityMigrationError::SourceIdentityMismatch);
+        }
+
+        let new_node_id = NodeIdV2::generate()
+            .map_err(IdentityMigrationError::NodeIdGeneration)?;
+
+        let new_statement = IdentityStatementV2::create(
+            new_node_id,
+            &key_pair,
+            issued_at_unix_ms,
+        )
+        .map_err(IdentityMigrationError::V2Statement)?;
+
+        let proof = IdentityContinuityProofV1ToV2::create(
+            &statement,
+            &new_statement,
+            &key_pair,
+            issued_at_unix_ms,
+        )
+        .map_err(IdentityMigrationError::ContinuityProof)?;
+
+        proof
+            .verify(&statement, &new_statement)
+            .map_err(IdentityMigrationError::ContinuityProof)?;
+
+        let identity = PersistentIdentityV2::from_migration_parts(
+            new_node_id,
+            key_pair,
+            new_statement,
+        )
+        .map_err(IdentityMigrationError::DestinationIdentity)?;
+
+        Ok(IdentityMigrationV1ToV2::new(identity, proof))
     }
 
     /// Prepare a geographic identity transition without modifying this identity.
@@ -431,6 +500,53 @@ mod tests {
         .unwrap();
 
         (mapping, identity)
+    }
+
+    #[test]
+    fn v1_to_v2_migration_preserves_key_and_proves_continuity() {
+        let (_mapping, identity) = fixture();
+
+        let old_node_id = identity.node_id().as_bytes().to_vec();
+        let old_statement = identity.statement().clone();
+        let old_public_key = *identity.key_pair().public_key();
+        let old_key_id = identity.key_pair().key_id();
+
+        let migration_timestamp = 1_800_000_500_000;
+
+        let migration = identity
+            .migrate_to_v2(migration_timestamp)
+            .unwrap();
+
+        let new_identity = migration.identity();
+        let proof = migration.proof();
+
+        // V2 uses a fresh, geography-independent NodeId.
+        assert_ne!(
+            new_identity.node_id().as_bytes().as_slice(),
+            old_node_id.as_slice()
+        );
+
+        // The existing device signing key and KeyId are preserved.
+        assert_eq!(new_identity.statement().public_key(), &old_public_key);
+        assert_eq!(new_identity.statement().key_id(), old_key_id);
+        assert_eq!(new_identity.key_pair().public_key(), &old_public_key);
+        assert_eq!(new_identity.key_pair().key_id(), old_key_id);
+
+        // The V2 statement is valid and uses the migration timestamp.
+        assert!(new_identity.statement().verify().is_ok());
+        assert_eq!(
+            new_identity.statement().issued_at_unix_ms(),
+            migration_timestamp
+        );
+
+        // The proof binds the exact old and new statements.
+        assert!(proof.verify(&old_statement, new_identity.statement()).is_ok());
+        assert_eq!(proof.key_id(), old_key_id);
+        assert_eq!(proof.public_key(), &old_public_key);
+        assert_eq!(proof.issued_at_unix_ms(), migration_timestamp);
+
+        // The original V1 statement remains a valid historical statement.
+        assert!(old_statement.verify().is_ok());
     }
 
     #[test]
