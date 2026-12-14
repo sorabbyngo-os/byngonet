@@ -150,6 +150,66 @@ impl PersistentIdentityV2 {
         &self.statement
     }
 
+    /// Sign a V2 responder handshake proof without exposing the private key.
+    pub(crate) fn sign_handshake_response_v2(
+        &self,
+        initiator: &IdentityStatementV2,
+        protocol_version: u16,
+        initiator_nonce: &[u8; 32],
+        responder_nonce: &[u8; 32],
+    ) -> Result<[u8; 64], crate::protocol_auth_v2::ProtocolAuthV2Error> {
+        crate::protocol_auth_v2::sign_handshake_response_v2(
+            &self.statement,
+            &self.key_pair,
+            initiator,
+            protocol_version,
+            initiator_nonce,
+            responder_nonce,
+        )
+    }
+
+    /// Sign a V2 initiator handshake proof without exposing the private key.
+    pub(crate) fn sign_handshake_finish_v2(
+        &self,
+        responder: &IdentityStatementV2,
+        protocol_version: u16,
+        initiator_nonce: &[u8; 32],
+        responder_nonce: &[u8; 32],
+    ) -> Result<[u8; 64], crate::protocol_auth_v2::ProtocolAuthV2Error> {
+        crate::protocol_auth_v2::sign_handshake_finish_v2(
+            &self.statement,
+            &self.key_pair,
+            responder,
+            protocol_version,
+            initiator_nonce,
+            responder_nonce,
+        )
+    }
+
+    /// Sign a V2 session offer addressed to a specific peer.
+    pub(crate) fn sign_session_offer_v2(
+        &self,
+        peer: &IdentityStatementV2,
+        protocol_version: u16,
+        ephemeral_public_key: &[u8; 32],
+        nonce: &[u8; 32],
+    ) -> Result<[u8; 64], crate::protocol_auth_v2::ProtocolAuthV2Error> {
+        let context = crate::protocol_auth_v2::SessionOfferContextV2 {
+            sender: &self.statement,
+            peer,
+            protocol_version,
+            sender_node_id: &self.node_id,
+            peer_node_id: peer.node_id(),
+            ephemeral_public_key,
+            nonce,
+        };
+
+        crate::protocol_auth_v2::sign_session_offer_v2(
+            &context,
+            &self.key_pair,
+        )
+    }
+
     #[cfg(test)]
     pub(crate) const fn key_pair(&self) -> &DeviceKeyPair {
         &self.key_pair

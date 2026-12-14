@@ -18,6 +18,7 @@ pub mod identity_migration;
 pub mod persistent_identity;
 pub mod persistent_identity_v2;
 pub mod protocol_auth;
+pub mod protocol_auth_v2;
 pub mod session;
 pub mod storage_key;
 
