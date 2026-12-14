@@ -9,6 +9,7 @@ use crate::identity_statement_v2::IdentityStatementV2;
 use crate::node_id_v2::NodeIdV2;
 
 use ed25519_dalek::{Signature, VerifyingKey};
+use sha2::{Digest, Sha256};
 use std::fmt;
 
 const IDENTITY_FORMAT_VERSION: u16 = 2;
@@ -288,6 +289,85 @@ pub fn verify_session_offer_v2(
 
     let message = session_offer_transcript_v2(context);
     verify_signature(context.sender, &message, signature)
+}
+
+
+/// Domain separating the verified V2 handshake binding from other hashes.
+const HANDSHAKE_BINDING_DOMAIN_V2: &[u8] =
+    b"SORABBYNGO-BYNGONET-HANDSHAKE-BINDING-V2\0";
+
+/// Verify both role-specific proofs and derive a digest binding the
+/// authenticated identities, protocol version, nonces, and signatures.
+///
+/// This function is crate-private: callers cannot manufacture a trusted
+/// handshake binding from an arbitrary digest.
+pub(crate) fn verified_handshake_binding_digest_v2(
+    initiator: &IdentityStatementV2,
+    responder: &IdentityStatementV2,
+    protocol_version: u16,
+    initiator_nonce: &[u8; 32],
+    responder_nonce: &[u8; 32],
+    responder_signature: &[u8; 64],
+    initiator_signature: &[u8; 64],
+) -> Result<[u8; 32], ProtocolAuthV2Error> {
+    verify_handshake_response_v2(
+        initiator,
+        responder,
+        protocol_version,
+        initiator_nonce,
+        responder_nonce,
+        responder_signature,
+    )?;
+
+    verify_handshake_finish_v2(
+        initiator,
+        responder,
+        protocol_version,
+        initiator_nonce,
+        responder_nonce,
+        initiator_signature,
+    )?;
+
+    let responder_transcript = handshake_transcript(
+        HANDSHAKE_RESPONDER_DOMAIN,
+        protocol_version,
+        initiator,
+        responder,
+        initiator_nonce,
+        responder_nonce,
+    );
+
+    let initiator_transcript = handshake_transcript(
+        HANDSHAKE_INITIATOR_DOMAIN,
+        protocol_version,
+        initiator,
+        responder,
+        initiator_nonce,
+        responder_nonce,
+    );
+
+    let mut binding = Vec::with_capacity(
+        HANDSHAKE_BINDING_DOMAIN_V2.len()
+            + responder_transcript.len()
+            + initiator_transcript.len()
+            + 136,
+    );
+
+    binding.extend_from_slice(HANDSHAKE_BINDING_DOMAIN_V2);
+
+    binding.extend_from_slice(&(responder_transcript.len() as u32).to_be_bytes());
+    binding.extend_from_slice(&responder_transcript);
+    binding.extend_from_slice(responder_signature);
+
+    binding.extend_from_slice(&(initiator_transcript.len() as u32).to_be_bytes());
+    binding.extend_from_slice(&initiator_transcript);
+    binding.extend_from_slice(initiator_signature);
+
+    let digest = Sha256::digest(&binding);
+
+    let mut result = [0u8; 32];
+    result.copy_from_slice(&digest);
+    Ok(result)
 }
 
 #[cfg(test)]

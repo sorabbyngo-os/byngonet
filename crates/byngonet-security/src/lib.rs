@@ -7,6 +7,7 @@
 
 pub mod cryptography;
 pub mod encrypted_storage;
+pub mod handshake_v2;
 pub mod identity_statement;
 pub mod identity_statement_v2;
 pub mod identity_continuity;
