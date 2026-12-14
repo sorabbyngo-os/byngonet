@@ -221,6 +221,7 @@ pub struct SessionOfferContextV2<'a> {
     pub protocol_version: u16,
     pub sender_node_id: &'a NodeIdV2,
     pub peer_node_id: &'a NodeIdV2,
+    pub handshake_digest: &'a [u8; 32],
     pub ephemeral_public_key: &'a [u8; 32],
     pub nonce: &'a [u8; 32],
 }
@@ -246,6 +247,7 @@ fn session_offer_transcript_v2(
     output.extend_from_slice(&(peer_node_id.len() as u16).to_be_bytes());
     output.extend_from_slice(peer_node_id);
 
+    output.extend_from_slice(context.handshake_digest);
     output.extend_from_slice(context.ephemeral_public_key);
     output.extend_from_slice(context.nonce);
 
@@ -512,6 +514,7 @@ mod tests {
             protocol_version: 2,
             sender_node_id: &sender_id,
             peer_node_id: &peer_id,
+            handshake_digest: &[0x80; 32],
             ephemeral_public_key: &ephemeral_public_key,
             nonce: &nonce,
         };
@@ -544,6 +547,7 @@ mod tests {
             protocol_version: 2,
             sender_node_id: &sender_id,
             peer_node_id: &wrong_peer_id,
+            handshake_digest: &[0x80; 32],
             ephemeral_public_key: &[0x91; 32],
             nonce: &[0x92; 32],
         };

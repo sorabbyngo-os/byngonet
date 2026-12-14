@@ -93,8 +93,6 @@ pub struct HandshakeBindingV2 {
     initiator_node_id: NodeIdV2,
     responder_node_id: NodeIdV2,
     protocol_version: u16,
-    initiator_nonce: [u8; NONCE_LENGTH],
-    responder_nonce: [u8; NONCE_LENGTH],
     digest: [u8; 32],
 }
 
@@ -117,14 +115,6 @@ impl HandshakeBindingV2 {
 
     pub(crate) fn protocol_version(&self) -> u16 {
         self.protocol_version
-    }
-
-    pub(crate) fn initiator_nonce(&self) -> &[u8; NONCE_LENGTH] {
-        &self.initiator_nonce
-    }
-
-    pub(crate) fn responder_nonce(&self) -> &[u8; NONCE_LENGTH] {
-        &self.responder_nonce
     }
 
     pub(crate) fn digest(&self) -> &[u8; 32] {
@@ -153,8 +143,6 @@ fn create_binding(
     initiator: IdentityStatementV2,
     responder: IdentityStatementV2,
     protocol_version: u16,
-    initiator_nonce: [u8; NONCE_LENGTH],
-    responder_nonce: [u8; NONCE_LENGTH],
     digest: [u8; 32],
 ) -> HandshakeBindingV2 {
     HandshakeBindingV2 {
@@ -163,8 +151,6 @@ fn create_binding(
         initiator,
         responder,
         protocol_version,
-        initiator_nonce,
-        responder_nonce,
         digest,
     }
 }
@@ -268,8 +254,6 @@ impl HandshakeInitiatorV2 {
             self.initiator,
             response.responder,
             self.protocol_version,
-            self.initiator_nonce,
-            response.responder_nonce,
             digest,
         );
 
@@ -353,8 +337,6 @@ impl HandshakeResponderV2 {
             self.initiator,
             self.responder,
             self.protocol_version,
-            self.initiator_nonce,
-            self.responder_nonce,
             digest,
         ))
     }

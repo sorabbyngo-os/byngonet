@@ -193,6 +193,7 @@ impl PersistentIdentityV2 {
         protocol_version: u16,
         ephemeral_public_key: &[u8; 32],
         nonce: &[u8; 32],
+        handshake_digest: &[u8; 32],
     ) -> Result<[u8; 64], crate::protocol_auth_v2::ProtocolAuthV2Error> {
         let context = crate::protocol_auth_v2::SessionOfferContextV2 {
             sender: &self.statement,
@@ -200,6 +201,7 @@ impl PersistentIdentityV2 {
             protocol_version,
             sender_node_id: &self.node_id,
             peer_node_id: peer.node_id(),
+            handshake_digest,
             ephemeral_public_key,
             nonce,
         };
