@@ -1331,6 +1331,97 @@ mod tests {
             .expect("publish migration journal fixture");
     }
 
+    fn install_test_active_v2_identity(
+        store: &SecureIdentityStore,
+        mapping: &CountryMapping,
+        leave_journal: bool,
+    ) {
+        let v1_identity = store
+            .load_identity_without_recovery(mapping)
+            .expect("load V1 identity for active V2 fixture");
+        let v1_statement = v1_identity.statement().clone();
+
+        let migration = v1_identity
+            .migrate_to_v2(1_800_000_700_000)
+            .expect("prepare active V2 fixture");
+
+        let v2_record = migration.identity().to_record_bytes();
+
+        let journal_bytes = MigrationJournal::encode(
+            &v1_statement,
+            migration.identity().statement(),
+            migration.proof(),
+            &v2_record,
+        )
+        .expect("encode active V2 migration journal");
+
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                &journal_bytes,
+            )
+            .expect("publish active V2 migration journal");
+
+        store
+            .publish_encrypted_artifact(
+                IDENTITY_V2_FILE,
+                StoragePurpose::IdentityV2,
+                &v2_record,
+            )
+            .expect("publish active V2 identity record");
+
+        let (reloaded_v2, reloaded_record) = store
+            .load_v2_identity_without_activation()
+            .expect("reload active V2 identity record");
+        assert_eq!(
+            reloaded_v2.statement(),
+            migration.identity().statement(),
+            "reloaded V2 statement must match migration"
+        );
+
+        let marker_bytes = ActiveIdentityMarker::encode(
+            &v1_statement,
+            migration.identity().statement(),
+            migration.proof(),
+            digest_v2_record(&reloaded_record),
+        )
+        .expect("encode active V2 marker");
+
+        store
+            .publish_encrypted_artifact(
+                ACTIVE_IDENTITY_FILE,
+                StoragePurpose::ActiveIdentityMarker,
+                &marker_bytes,
+            )
+            .expect("publish active V2 marker");
+
+        if !leave_journal {
+            store
+                .load_validated_migration_journal(mapping)
+                .expect("validate completed migration journal before removal");
+
+            store
+                .remove_migration_journal()
+                .expect("remove completed migration journal");
+        }
+
+        store
+            .validate_active_v2_identity(mapping)
+            .expect("validate complete active V2 identity");
+
+        let expected_configuration = if leave_journal {
+            IdentityArtifactConfiguration::V2ActiveCleanupPending
+        } else {
+            IdentityArtifactConfiguration::V2Active
+        };
+
+        assert_eq!(
+            store.identity_artifact_configuration().unwrap(),
+            expected_configuration
+        );
+    }
+
     #[test]
     fn artifact_exists_distinguishes_missing_and_safe_files() {
         let directory = TestDirectory::new();
@@ -2179,6 +2270,98 @@ mod tests {
         assert_eq!(unchanged.statement(), identity.statement());
         assert!(directory.path().join(MIGRATION_JOURNAL_FILE).exists());
         assert!(!directory.path().join(JOURNAL_FILE).exists());
+    }
+
+
+    #[test]
+    fn load_refuses_to_bypass_active_v2_identity() {
+        for leave_journal in [false, true] {
+            let directory = TestDirectory::new();
+            let (mapping, identity) = fixture();
+            let store =
+                SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                    .unwrap();
+
+            store.create_new(&identity).unwrap();
+            install_test_active_v2_identity(&store, &mapping, leave_journal);
+
+            assert!(matches!(
+                store.load(&mapping),
+                Err(SecureStoreError::V2IdentityActive)
+            ));
+
+            let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+            assert_eq!(unchanged.statement(), identity.statement());
+            assert_eq!(
+                directory.path().join(MIGRATION_JOURNAL_FILE).exists(),
+                leave_journal
+            );
+        }
+    }
+
+    #[test]
+    fn create_new_refuses_to_overwrite_active_v2_identity() {
+        for leave_journal in [false, true] {
+            let directory = TestDirectory::new();
+            let (mapping, identity) = fixture();
+            let (_, another_identity) = fixture();
+            let store =
+                SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                    .unwrap();
+
+            store.create_new(&identity).unwrap();
+            install_test_active_v2_identity(&store, &mapping, leave_journal);
+
+            assert!(matches!(
+                store.create_new(&another_identity),
+                Err(SecureStoreError::V2IdentityActive)
+            ));
+
+            let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+            assert_eq!(unchanged.statement(), identity.statement());
+            assert_eq!(
+                directory.path().join(MIGRATION_JOURNAL_FILE).exists(),
+                leave_journal
+            );
+        }
+    }
+
+    #[test]
+    fn transition_identity_refuses_to_run_with_active_v2_identity() {
+        for leave_journal in [false, true] {
+            let directory = TestDirectory::new();
+            let (mapping, identity) = fixture();
+            let store =
+                SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                    .unwrap();
+
+            store.create_new(&identity).unwrap();
+
+            let country = CountryCode::parse("UG").unwrap();
+            let prepared = identity
+                .prepare_transition(
+                    Continent::Africa,
+                    Some(country),
+                    &mapping,
+                    1_800_000_640_000,
+                )
+                .unwrap();
+
+            install_test_active_v2_identity(&store, &mapping, leave_journal);
+
+            assert!(matches!(
+                store.transition_identity(&identity, &prepared, &mapping),
+                Err(SecureStoreError::V2IdentityActive)
+            ));
+
+            let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+            assert_eq!(unchanged.statement(), identity.statement());
+            assert_eq!(
+                directory.path().join(MIGRATION_JOURNAL_FILE).exists(),
+                leave_journal
+            );
+            assert!(!directory.path().join(JOURNAL_FILE).exists());
+        }
     }
 
     fn install_test_journal(
