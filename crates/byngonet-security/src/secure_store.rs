@@ -16,6 +16,10 @@ use crate::encrypted_storage::{
     EncryptedStorageError, StoragePurpose, decrypt as decrypt_storage, encrypt as encrypt_storage,
 };
 use crate::identity_statement::{IDENTITY_STATEMENT_LENGTH, IdentityStatement};
+use crate::identity_migration_storage::{
+    ActiveIdentityMarker, digest_v2_record,
+};
+use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::identity_transition::{IDENTITY_TRANSITION_LENGTH, IdentityTransition};
 use crate::mapping::CountryMapping;
 use crate::persistent_identity::{
@@ -565,6 +569,67 @@ impl SecureIdentityStore {
 
         PersistentIdentity::from_record_bytes(&plaintext, mapping)
             .map_err(SecureStoreError::InvalidRecord)
+    }
+
+    /// Load and validate the protected V2 identity record.
+    ///
+    /// This does not make V2 active. Activation is established separately
+    /// by the authenticated active-identity marker.
+    fn load_v2_identity_without_activation(
+        &self,
+    ) -> Result<(PersistentIdentityV2, Zeroizing<Vec<u8>>), SecureStoreError> {
+        let record = self.read_encrypted_artifact(
+            IDENTITY_V2_FILE,
+            StoragePurpose::IdentityV2,
+        )?;
+
+        let identity = PersistentIdentityV2::from_record_bytes(&record)
+            .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
+
+        Ok((identity, record))
+    }
+
+    /// Validate the V2 active marker against both the historical V1 identity
+    /// and the protected V2 record.
+    ///
+    /// The marker is the activation authority. A V2 record without a valid
+    /// marker is never treated as an active identity.
+    fn validate_active_v2_identity(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<PersistentIdentityV2, SecureStoreError> {
+        let marker_bytes = self.read_encrypted_artifact(
+            ACTIVE_IDENTITY_FILE,
+            StoragePurpose::ActiveIdentityMarker,
+        )?;
+
+        let marker = ActiveIdentityMarker::decode(&marker_bytes, mapping)
+            .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
+
+        let v1_identity = self.load_identity_without_recovery(mapping)?;
+
+        if v1_identity.statement().to_bytes()
+            != marker.v1_statement().to_bytes()
+        {
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        let (v2_identity, v2_record) =
+            self.load_v2_identity_without_activation()?;
+
+        if v2_identity.statement() != marker.v2_statement() {
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        marker.proof()
+            .verify(marker.v1_statement(), marker.v2_statement())
+            .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
+
+        if digest_v2_record(&v2_record) != *marker.v2_record_digest() {
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        Ok(v2_identity)
     }
 
     fn random_temporary_name(prefix: &str) -> Result<String, SecureStoreError> {
