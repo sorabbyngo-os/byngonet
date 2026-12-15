@@ -7,6 +7,11 @@
 
 use std::fmt;
 
+use chacha20poly1305::{
+    aead::{Aead, KeyInit, Payload},
+    ChaCha20Poly1305, Nonce,
+};
+
 use aws_lc_rs::hkdf::{Salt, HKDF_SHA256};
 use aws_lc_rs::hmac;
 use getrandom::fill;
@@ -32,6 +37,8 @@ const KEY_LABEL_CONFIRM_I2R: &[u8] = b"confirmation-initiator-to-responder";
 const KEY_LABEL_CONFIRM_R2I: &[u8] = b"confirmation-responder-to-initiator";
 const KEY_LABEL_APP_I2R: &[u8] = b"application-initiator-to-responder";
 const KEY_LABEL_APP_R2I: &[u8] = b"application-responder-to-initiator";
+const KEY_LABEL_NONCE_I2R: &[u8] = b"application-nonce-prefix-initiator-to-responder";
+const KEY_LABEL_NONCE_R2I: &[u8] = b"application-nonce-prefix-responder-to-initiator";
 
 const KEY_CONFIRMATION_DOMAIN_V2: &[u8] = b"SORABBYNGO-BYNGONET-V2-KEY-CONFIRMATION";
 
@@ -75,6 +82,13 @@ pub enum SessionErrorV2 {
     InvalidConfirmationState,
     ConfirmationCryptoFailed,
     ConfirmationFailed,
+    InvalidApplicationMessage,
+    InvalidApplicationState,
+    ApplicationCryptoFailed,
+    ApplicationSessionFailed,
+    ApplicationSessionClosed,
+    ApplicationSequenceMismatch,
+    ApplicationSequenceExhausted,
     ProtocolAuthentication(ProtocolAuthV2Error),
 }
 
@@ -125,6 +139,27 @@ impl fmt::Display for SessionErrorV2 {
                 f.write_str("V2 key confirmation HMAC operation failed")
             }
             Self::ConfirmationFailed => f.write_str("V2 key confirmation has permanently failed"),
+            Self::InvalidApplicationMessage => {
+                f.write_str("V2 application message metadata is invalid")
+            }
+            Self::InvalidApplicationState => {
+                f.write_str("V2 application session is not in an active state")
+            }
+            Self::ApplicationCryptoFailed => {
+                f.write_str("V2 application message encryption or authentication failed")
+            }
+            Self::ApplicationSessionFailed => {
+                f.write_str("V2 application session has permanently failed")
+            }
+            Self::ApplicationSessionClosed => {
+                f.write_str("V2 application session is closed")
+            }
+            Self::ApplicationSequenceMismatch => {
+                f.write_str("V2 application message sequence is replayed or out of order")
+            }
+            Self::ApplicationSequenceExhausted => {
+                f.write_str("V2 application message sequence space is exhausted")
+            }
             Self::ProtocolAuthentication(error) => {
                 write!(f, "V2 session offer authentication failed: {error}")
             }
@@ -346,12 +381,17 @@ impl SessionHandshakeV2 {
         let application_i2r = expand_session_key(&prk, KEY_LABEL_APP_I2R)?;
         let application_r2i = expand_session_key(&prk, KEY_LABEL_APP_R2I)?;
 
+        let nonce_prefix_i2r = expand_nonce_prefix(&prk, KEY_LABEL_NONCE_I2R)?;
+        let nonce_prefix_r2i = expand_nonce_prefix(&prk, KEY_LABEL_NONCE_R2I)?;
+
         // The full transcript digest is the session identifier.
         // It is public transcript-derived data, not secret material.
         let session_id = transcript_digest;
 
         Ok(SessionKeyMaterialV2 {
             role: self.role,
+            local_node_id: self.local_node_id,
+            peer_node_id: self.peer_node_id,
             protocol_version: self.protocol_version,
             session_id,
             transcript_digest,
@@ -359,6 +399,8 @@ impl SessionHandshakeV2 {
             confirmation_r2i,
             application_i2r,
             application_r2i,
+            nonce_prefix_i2r,
+            nonce_prefix_r2i,
         })
     }
 
@@ -452,6 +494,8 @@ impl SessionHandshakeV2 {
 /// so application and transport callers cannot obtain raw session keys.
 pub(crate) struct SessionKeyMaterialV2 {
     pub(crate) role: SessionRoleV2,
+    pub(crate) local_node_id: NodeIdV2,
+    pub(crate) peer_node_id: NodeIdV2,
     pub(crate) protocol_version: u16,
     pub(crate) session_id: [u8; 32],
     pub(crate) transcript_digest: [u8; 32],
@@ -459,6 +503,8 @@ pub(crate) struct SessionKeyMaterialV2 {
     pub(crate) confirmation_r2i: Zeroizing<[u8; 32]>,
     pub(crate) application_i2r: Zeroizing<[u8; 32]>,
     pub(crate) application_r2i: Zeroizing<[u8; 32]>,
+    pub(crate) nonce_prefix_i2r: Zeroizing<[u8; 4]>,
+    pub(crate) nonce_prefix_r2i: Zeroizing<[u8; 4]>,
 }
 
 /// The protocol stage carried by a V2 key confirmation message.
@@ -497,17 +543,23 @@ enum ConfirmationPhaseV2 {
     Failed,
 }
 
-/// Confirmation-only state for one derived V2 session.
+/// Confirmation state for one derived V2 session.
 ///
-/// This consumes the complete key material. Application keys are dropped
-/// and are never stored in or exposed through this confirmation object.
+/// Application keys remain in zeroizing storage and cannot be transferred
+/// into an application session until mutual confirmation succeeds.
 pub(crate) struct KeyConfirmationStateV2 {
     role: SessionRoleV2,
+    local_node_id: NodeIdV2,
+    peer_node_id: NodeIdV2,
     protocol_version: u16,
     session_id: [u8; 32],
     transcript_digest: [u8; 32],
     confirmation_i2r: Zeroizing<[u8; 32]>,
     confirmation_r2i: Zeroizing<[u8; 32]>,
+    application_i2r: Zeroizing<[u8; 32]>,
+    application_r2i: Zeroizing<[u8; 32]>,
+    nonce_prefix_i2r: Zeroizing<[u8; 4]>,
+    nonce_prefix_r2i: Zeroizing<[u8; 4]>,
     phase: ConfirmationPhaseV2,
 }
 
@@ -515,12 +567,17 @@ impl KeyConfirmationStateV2 {
     pub(crate) fn new(material: SessionKeyMaterialV2) -> Self {
         let SessionKeyMaterialV2 {
             role,
+            local_node_id,
+            peer_node_id,
             protocol_version,
             session_id,
             transcript_digest,
             confirmation_i2r,
             confirmation_r2i,
-            ..
+            application_i2r,
+            application_r2i,
+            nonce_prefix_i2r,
+            nonce_prefix_r2i,
         } = material;
 
         let phase = match role {
@@ -530,11 +587,17 @@ impl KeyConfirmationStateV2 {
 
         Self {
             role,
+            local_node_id,
+            peer_node_id,
             protocol_version,
             session_id,
             transcript_digest,
             confirmation_i2r,
             confirmation_r2i,
+            application_i2r,
+            application_r2i,
+            nonce_prefix_i2r,
+            nonce_prefix_r2i,
             phase,
         }
     }
@@ -700,6 +763,20 @@ impl KeyConfirmationStateV2 {
         matches!(self.phase, ConfirmationPhaseV2::Confirmed)
     }
 
+    /// Consume confirmed key material into the application-session layer.
+    ///
+    /// This is crate-private. No application session can be constructed
+    /// through this path before the three-message confirmation completes.
+    pub(crate) fn into_application_session(
+        self,
+    ) -> Result<ApplicationSessionV2, SessionErrorV2> {
+        if self.phase != ConfirmationPhaseV2::Confirmed {
+            return Err(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        ApplicationSessionV2::from_confirmed(self)
+    }
+
     fn create_message(
         &self,
         sender_role: SessionRoleV2,
@@ -769,6 +846,322 @@ impl KeyConfirmationStateV2 {
     }
 }
 
+
+const APPLICATION_MESSAGE_DOMAIN_V2: &[u8] =
+    b"SORABBYNGO-BYNGONET-V2-APPLICATION-MESSAGE";
+
+/// Public transport representation of an encrypted V2 application message.
+///
+/// The metadata is authenticated as AEAD associated data. Ciphertext includes
+/// the ChaCha20-Poly1305 authentication tag.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ApplicationMessageV2 {
+    pub version: u16,
+    pub session_id: [u8; 32],
+    pub sender_node_id: NodeIdV2,
+    pub recipient_node_id: NodeIdV2,
+    pub message_type: u16,
+    pub sequence: u64,
+    pub ciphertext: Vec<u8>,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ApplicationSessionPhaseV2 {
+    Active,
+    Failed,
+    Closed,
+}
+
+/// Established V2 application session.
+///
+/// This type has no public constructor and does not implement Clone,
+/// Debug, or serialization. Application keys remain private to Security.
+pub(crate) struct ApplicationSessionV2 {
+    role: SessionRoleV2,
+    protocol_version: u16,
+    local_node_id: NodeIdV2,
+    peer_node_id: NodeIdV2,
+    session_id: [u8; 32],
+    transcript_digest: [u8; 32],
+    send_key: Zeroizing<[u8; 32]>,
+    receive_key: Zeroizing<[u8; 32]>,
+    send_nonce_prefix: Zeroizing<[u8; 4]>,
+    receive_nonce_prefix: Zeroizing<[u8; 4]>,
+    send_sequence: Option<u64>,
+    receive_sequence: Option<u64>,
+    phase: ApplicationSessionPhaseV2,
+}
+
+impl ApplicationSessionV2 {
+    /// The only constructor consumes mutually confirmed key material.
+    fn from_confirmed(
+        confirmation: KeyConfirmationStateV2,
+    ) -> Result<Self, SessionErrorV2> {
+        if confirmation.phase != ConfirmationPhaseV2::Confirmed {
+            return Err(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        let KeyConfirmationStateV2 {
+            role,
+            local_node_id,
+            peer_node_id,
+            protocol_version,
+            session_id,
+            transcript_digest,
+            confirmation_i2r: _,
+            confirmation_r2i: _,
+            application_i2r,
+            application_r2i,
+            nonce_prefix_i2r,
+            nonce_prefix_r2i,
+            phase: _,
+        } = confirmation;
+
+        let (send_key, receive_key, send_nonce_prefix, receive_nonce_prefix) =
+            match role {
+                SessionRoleV2::Initiator => (
+                    application_i2r,
+                    application_r2i,
+                    nonce_prefix_i2r,
+                    nonce_prefix_r2i,
+                ),
+                SessionRoleV2::Responder => (
+                    application_r2i,
+                    application_i2r,
+                    nonce_prefix_r2i,
+                    nonce_prefix_i2r,
+                ),
+            };
+
+        Ok(Self {
+            role,
+            protocol_version,
+            local_node_id,
+            peer_node_id,
+            session_id,
+            transcript_digest,
+            send_key,
+            receive_key,
+            send_nonce_prefix,
+            receive_nonce_prefix,
+            send_sequence: Some(0),
+            receive_sequence: Some(0),
+            phase: ApplicationSessionPhaseV2::Active,
+        })
+    }
+
+    pub(crate) const fn is_active(&self) -> bool {
+        matches!(self.phase, ApplicationSessionPhaseV2::Active)
+    }
+
+    pub(crate) const fn role(&self) -> SessionRoleV2 {
+        self.role
+    }
+
+    /// Encrypt one outbound message.
+    ///
+    /// The sequence number is consumed before attempting encryption.
+    /// An encryption failure therefore cannot permit nonce reuse.
+    pub(crate) fn encrypt(
+        &mut self,
+        message_type: u16,
+        plaintext: &[u8],
+    ) -> Result<ApplicationMessageV2, SessionErrorV2> {
+        self.ensure_active()?;
+
+        let sequence = match self.send_sequence {
+            Some(sequence) => sequence,
+            None => {
+                return self.fail(SessionErrorV2::ApplicationSequenceExhausted);
+            }
+        };
+
+        // Reserve the sequence before any cryptographic operation.
+        self.send_sequence = sequence.checked_add(1);
+
+        let nonce_bytes = make_application_nonce(&self.send_nonce_prefix, sequence);
+        let aad = application_message_aad(
+            self.protocol_version,
+            &self.session_id,
+            &self.local_node_id,
+            &self.peer_node_id,
+            message_type,
+            sequence,
+        );
+
+        let encryption_result = {
+            let cipher = match ChaCha20Poly1305::new_from_slice(&self.send_key[..]) {
+                Ok(cipher) => cipher,
+                Err(_) => {
+                    return self.fail(SessionErrorV2::ApplicationCryptoFailed);
+                }
+            };
+
+            cipher.encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: &aad,
+                },
+            )
+        };
+
+        let ciphertext = match encryption_result {
+            Ok(ciphertext) => ciphertext,
+            Err(_) => return self.fail(SessionErrorV2::ApplicationCryptoFailed),
+        };
+
+        Ok(ApplicationMessageV2 {
+            version: self.protocol_version,
+            session_id: self.session_id,
+            sender_node_id: self.local_node_id,
+            recipient_node_id: self.peer_node_id,
+            message_type,
+            sequence,
+            ciphertext,
+        })
+    }
+
+    /// Authenticate and decrypt exactly the next expected inbound message.
+    ///
+    /// The receive counter advances only after successful authentication.
+    /// Any protocol or authentication failure permanently terminates the
+    /// session under the V2 fail-closed policy.
+    pub(crate) fn decrypt(
+        &mut self,
+        message: &ApplicationMessageV2,
+    ) -> Result<(u16, Vec<u8>), SessionErrorV2> {
+        self.ensure_active()?;
+
+        if message.version != self.protocol_version
+            || message.session_id != self.session_id
+            || message.sender_node_id != self.peer_node_id
+            || message.recipient_node_id != self.local_node_id
+        {
+            return self.fail(SessionErrorV2::InvalidApplicationMessage);
+        }
+
+        let expected_sequence = match self.receive_sequence {
+            Some(sequence) => sequence,
+            None => {
+                return self.fail(SessionErrorV2::ApplicationSequenceExhausted);
+            }
+        };
+
+        if message.sequence != expected_sequence {
+            return self.fail(SessionErrorV2::ApplicationSequenceMismatch);
+        }
+
+        let nonce_bytes =
+            make_application_nonce(&self.receive_nonce_prefix, message.sequence);
+
+        let aad = application_message_aad(
+            message.version,
+            &message.session_id,
+            &message.sender_node_id,
+            &message.recipient_node_id,
+            message.message_type,
+            message.sequence,
+        );
+
+        let decryption_result = {
+            let cipher = match ChaCha20Poly1305::new_from_slice(&self.receive_key[..]) {
+                Ok(cipher) => cipher,
+                Err(_) => {
+                    return self.fail(SessionErrorV2::ApplicationCryptoFailed);
+                }
+            };
+
+            cipher.decrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: &message.ciphertext,
+                    aad: &aad,
+                },
+            )
+        };
+
+        let plaintext = match decryption_result {
+            Ok(plaintext) => plaintext,
+            Err(_) => return self.fail(SessionErrorV2::ApplicationCryptoFailed),
+        };
+
+        // Advance only after successful AEAD authentication.
+        self.receive_sequence = expected_sequence.checked_add(1);
+
+        Ok((message.message_type, plaintext))
+    }
+
+    /// Close the session and immediately destroy its usable key material.
+    pub(crate) fn close(&mut self) {
+        if self.phase == ApplicationSessionPhaseV2::Active {
+            self.zeroize_keys();
+            self.phase = ApplicationSessionPhaseV2::Closed;
+        }
+    }
+
+    fn ensure_active(&self) -> Result<(), SessionErrorV2> {
+        match self.phase {
+            ApplicationSessionPhaseV2::Active => Ok(()),
+            ApplicationSessionPhaseV2::Failed => {
+                Err(SessionErrorV2::ApplicationSessionFailed)
+            }
+            ApplicationSessionPhaseV2::Closed => {
+                Err(SessionErrorV2::ApplicationSessionClosed)
+            }
+        }
+    }
+
+    fn zeroize_keys(&mut self) {
+        self.send_key.zeroize();
+        self.receive_key.zeroize();
+        self.send_nonce_prefix.zeroize();
+        self.receive_nonce_prefix.zeroize();
+    }
+
+    fn fail<T>(&mut self, error: SessionErrorV2) -> Result<T, SessionErrorV2> {
+        self.zeroize_keys();
+        self.phase = ApplicationSessionPhaseV2::Failed;
+        Err(error)
+    }
+}
+
+impl Drop for ApplicationSessionV2 {
+    fn drop(&mut self) {
+        self.zeroize_keys();
+        self.session_id.zeroize();
+        self.transcript_digest.zeroize();
+    }
+}
+
+fn make_application_nonce(prefix: &[u8; 4], sequence: u64) -> [u8; 12] {
+    let mut nonce = [0u8; 12];
+    nonce[..4].copy_from_slice(prefix);
+    nonce[4..].copy_from_slice(&sequence.to_be_bytes());
+    nonce
+}
+
+fn application_message_aad(
+    version: u16,
+    session_id: &[u8; 32],
+    sender_node_id: &NodeIdV2,
+    recipient_node_id: &NodeIdV2,
+    message_type: u16,
+    sequence: u64,
+) -> Vec<u8> {
+    let mut aad = Vec::with_capacity(APPLICATION_MESSAGE_DOMAIN_V2.len() + 112);
+
+    append_length_prefixed(&mut aad, APPLICATION_MESSAGE_DOMAIN_V2);
+    aad.extend_from_slice(&version.to_be_bytes());
+    aad.extend_from_slice(session_id);
+    aad.extend_from_slice(sender_node_id.as_bytes());
+    aad.extend_from_slice(recipient_node_id.as_bytes());
+    aad.extend_from_slice(&message_type.to_be_bytes());
+    aad.extend_from_slice(&sequence.to_be_bytes());
+
+    aad
+}
+
 fn confirmation_mac_input(
     version: u16,
     session_id: &[u8; 32],
@@ -831,6 +1224,25 @@ fn expand_session_key(
         .map_err(|_| SessionErrorV2::KeyDerivationFailed)?
         .fill(&mut output[..])
         .map_err(|_| SessionErrorV2::KeyDerivationFailed)?;
+
+    Ok(output)
+}
+
+fn expand_nonce_prefix(
+    prk: &aws_lc_rs::hkdf::Prk,
+    label: &[u8],
+) -> Result<Zeroizing<[u8; 4]>, SessionErrorV2> {
+    let mut info = Vec::with_capacity(SESSION_KEY_SCHEDULE_DOMAIN_V2.len() + label.len());
+
+    append_length_prefixed(&mut info, SESSION_KEY_SCHEDULE_DOMAIN_V2);
+    append_length_prefixed(&mut info, label);
+
+    // AWS-LC HKDF expansion uses a full SHA-256 output block here.
+    // Derive 32 bytes, then retain only the four-byte nonce prefix.
+    // The temporary 32-byte output is zeroized when it is dropped.
+    let expanded = expand_session_key(prk, label)?;
+    let mut output = Zeroizing::new([0u8; 4]);
+    output.copy_from_slice(&expanded[..4]);
 
     Ok(output)
 }
