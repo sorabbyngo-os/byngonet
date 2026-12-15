@@ -200,6 +200,48 @@ Core local functionality must not require internet connectivity. Discovery, adve
 
 The operating system service manager supervises the Byngonet supervisor. Byngonet manages its own component lifecycle and operational coordination.
 
+### Linux security-store bootstrap
+
+Byngonet exposes a Linux-only startup bootstrap API through
+`byngonet::bootstrap`.
+
+The bootstrap operation opens and loads the existing protected device
+identity and owner authority stores. It is a loading and readiness check,
+not a provisioning or first-boot initialization mechanism.
+
+The caller supplies:
+
+- Existing identity and authority storage directories.
+- Distinct, stable GNOME Secret Service key scopes for the two stores.
+- A validated `CountryMapping` used when loading the persistent identity.
+
+Both storage directories must already exist and satisfy the security
+requirements enforced by their respective stores.
+
+The bootstrap operation has two possible outcomes:
+
+- `BootstrapState::Ready`: both records were successfully loaded. The
+  returned `ReadyStores` retains ownership of both store handles and their
+  exclusive locks.
+- `BootstrapState::ProvisioningRequired`: one or both records are absent.
+  The result identifies which records are missing, and both store handles
+  are dropped so their locks are released.
+
+Callers must retain the `ReadyStores` value for as long as they depend on
+the opened stores and their lock protection. Its accessors provide shared
+references without transferring store ownership.
+
+Provider, storage-opening and record-loading failures are returned as
+`BootstrapError`. These failures must not be treated as missing records or
+silently converted into provisioning requests.
+
+The bootstrap API does not create directories, storage keys, identities,
+owner authorities or recovery credentials. Provisioning and recovery must
+be performed through their separately authorized workflows.
+
+The API is currently available only on Linux and depends on GNOME Secret
+Service for protected storage-key retrieval.
+
 ## Current implementation status
 
 **Architecture:** Established.

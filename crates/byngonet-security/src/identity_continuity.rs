@@ -28,6 +28,7 @@ pub enum IdentityContinuityProofError {
     InvalidNewStatement,
     IdentityKeyMismatch,
     StatementMismatch,
+    TimestampMismatch,
     InvalidPublicKey,
     InvalidSignature,
 }
@@ -42,6 +43,7 @@ impl fmt::Display for IdentityContinuityProofError {
             Self::InvalidNewStatement => "new V2 identity statement is invalid",
             Self::IdentityKeyMismatch => "V1 and V2 identity keys do not match",
             Self::StatementMismatch => "identity statements do not match the continuity proof",
+            Self::TimestampMismatch => "identity continuity proof timestamp does not match the V2 identity statement",
             Self::InvalidPublicKey => "identity continuity proof public key is invalid",
             Self::InvalidSignature => "identity continuity proof signature is invalid",
         };
@@ -79,6 +81,10 @@ impl IdentityContinuityProofV1ToV2 {
 
         new.verify()
             .map_err(|_| IdentityContinuityProofError::InvalidNewStatement)?;
+
+        if issued_at_unix_ms != new.issued_at_unix_ms() {
+            return Err(IdentityContinuityProofError::TimestampMismatch);
+        }
 
         if previous.public_key() != new.public_key()
             || previous.key_id() != new.key_id()
@@ -151,6 +157,10 @@ impl IdentityContinuityProofV1ToV2 {
 
         new.verify()
             .map_err(|_| IdentityContinuityProofError::InvalidNewStatement)?;
+
+        if self.issued_at_unix_ms != new.issued_at_unix_ms() {
+            return Err(IdentityContinuityProofError::TimestampMismatch);
+        }
 
         if previous.public_key() != new.public_key()
             || previous.key_id() != new.key_id()
@@ -281,7 +291,7 @@ mod tests {
             &old,
             &new,
             &key_pair,
-            1_800_000_000_002,
+            1_800_000_000_001,
         )
         .unwrap();
 
@@ -307,7 +317,7 @@ mod tests {
     fn rejects_invalid_domain() {
         let (_mapping, old, new, key_pair) = fixture();
         let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_002,
+            &old, &new, &key_pair, 1_800_000_000_001,
         ).unwrap();
 
         let mut bytes = proof.to_bytes();
@@ -323,7 +333,7 @@ mod tests {
     fn rejects_unsupported_version() {
         let (_mapping, old, new, key_pair) = fixture();
         let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_002,
+            &old, &new, &key_pair, 1_800_000_000_001,
         ).unwrap();
 
         let mut bytes = proof.to_bytes();
@@ -339,7 +349,7 @@ mod tests {
     fn rejects_signature_tampering() {
         let (_mapping, old, new, key_pair) = fixture();
         let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_002,
+            &old, &new, &key_pair, 1_800_000_000_001,
         ).unwrap();
 
         let mut bytes = proof.to_bytes();
@@ -356,7 +366,7 @@ mod tests {
     fn rejects_different_v2_statement() {
         let (_mapping, old, new, key_pair) = fixture();
         let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_002,
+            &old, &new, &key_pair, 1_800_000_000_001,
         ).unwrap();
 
         let other_key = DeviceKeyPair::from_seed(&[0x53; 32]);
@@ -376,7 +386,7 @@ mod tests {
     fn rejects_statement_substitution_with_same_key() {
         let (_mapping, old, new, key_pair) = fixture();
         let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_002,
+            &old, &new, &key_pair, 1_800_000_000_001,
         ).unwrap();
 
         let substituted = IdentityStatementV2::create(
@@ -392,13 +402,47 @@ mod tests {
     }
 
     #[test]
+    fn refuses_mismatched_timestamp_during_creation() {
+        let (_mapping, old, new, key_pair) = fixture();
+
+        assert_eq!(
+            IdentityContinuityProofV1ToV2::create(
+                &old,
+                &new,
+                &key_pair,
+                new.issued_at_unix_ms() + 1,
+            ),
+            Err(IdentityContinuityProofError::TimestampMismatch)
+        );
+    }
+
+    #[test]
+    fn refuses_mismatched_timestamp_during_verification() {
+        let (_mapping, old, new, key_pair) = fixture();
+        let mut proof = IdentityContinuityProofV1ToV2::create(
+            &old,
+            &new,
+            &key_pair,
+            new.issued_at_unix_ms(),
+        )
+        .unwrap();
+
+        proof.issued_at_unix_ms += 1;
+
+        assert_eq!(
+            proof.verify(&old, &new),
+            Err(IdentityContinuityProofError::TimestampMismatch)
+        );
+    }
+
+    #[test]
     fn refuses_different_signing_key_during_creation() {
         let (_mapping, old, new, _key_pair) = fixture();
         let wrong_key = DeviceKeyPair::from_seed(&[0x77; 32]);
 
         assert!(matches!(
             IdentityContinuityProofV1ToV2::create(
-                &old, &new, &wrong_key, 1_800_000_000_002,
+                &old, &new, &wrong_key, 1_800_000_000_001,
             ),
             Err(IdentityContinuityProofError::IdentityKeyMismatch)
         ));

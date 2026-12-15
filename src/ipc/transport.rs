@@ -46,11 +46,6 @@ impl IpcConnection {
     pub fn write_frame(&mut self, payload: &[u8]) -> Result<(), FrameError> {
         framing::write_frame(&mut self.stream, payload)
     }
-
-    /// Returns a reference to the underlying stream for controlled I/O.
-    pub fn stream(&self) -> &UnixStream {
-        &self.stream
-    }
 }
 
 /// A bound local IPC listener.
