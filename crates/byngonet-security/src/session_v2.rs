@@ -7,18 +7,19 @@
 
 use std::fmt;
 
-use aws_lc_rs::hkdf::{HKDF_SHA256, Salt};
+use aws_lc_rs::hkdf::{Salt, HKDF_SHA256};
+use aws_lc_rs::hmac;
 use getrandom::fill;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::handshake_v2::{BYNGONET_PROTOCOL_VERSION_V2, HandshakeBindingV2};
-use crate::identity_statement_v2::{IDENTITY_STATEMENT_V2_VERSION, IdentityStatementV2};
+use crate::handshake_v2::{HandshakeBindingV2, BYNGONET_PROTOCOL_VERSION_V2};
+use crate::identity_statement_v2::{IdentityStatementV2, IDENTITY_STATEMENT_V2_VERSION};
 use crate::node_id_v2::NodeIdV2;
 use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::protocol_auth_v2::{
-    ProtocolAuthV2Error, SessionOfferContextV2, verify_session_offer_v2,
+    verify_session_offer_v2, ProtocolAuthV2Error, SessionOfferContextV2,
 };
 
 const SESSION_OFFER_NONCE_LENGTH: usize = 32;
@@ -31,6 +32,8 @@ const KEY_LABEL_CONFIRM_I2R: &[u8] = b"confirmation-initiator-to-responder";
 const KEY_LABEL_CONFIRM_R2I: &[u8] = b"confirmation-responder-to-initiator";
 const KEY_LABEL_APP_I2R: &[u8] = b"application-initiator-to-responder";
 const KEY_LABEL_APP_R2I: &[u8] = b"application-responder-to-initiator";
+
+const KEY_CONFIRMATION_DOMAIN_V2: &[u8] = b"SORABBYNGO-BYNGONET-V2-KEY-CONFIRMATION";
 
 /// The authenticated role of this endpoint in the completed handshake.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -67,6 +70,11 @@ pub enum SessionErrorV2 {
     KeyMaterialAlreadyDerived,
     InvalidSharedSecret,
     KeyDerivationFailed,
+    InvalidConfirmationMessage,
+    InvalidConfirmationTag,
+    InvalidConfirmationState,
+    ConfirmationCryptoFailed,
+    ConfirmationFailed,
     ProtocolAuthentication(ProtocolAuthV2Error),
 }
 
@@ -104,6 +112,19 @@ impl fmt::Display for SessionErrorV2 {
                 f.write_str("X25519 produced an invalid all-zero shared secret")
             }
             Self::KeyDerivationFailed => f.write_str("V2 session HKDF key derivation failed"),
+            Self::InvalidConfirmationMessage => {
+                f.write_str("V2 key confirmation message does not match this session")
+            }
+            Self::InvalidConfirmationTag => {
+                f.write_str("V2 key confirmation authentication failed")
+            }
+            Self::InvalidConfirmationState => {
+                f.write_str("V2 key confirmation message is invalid for the current state")
+            }
+            Self::ConfirmationCryptoFailed => {
+                f.write_str("V2 key confirmation HMAC operation failed")
+            }
+            Self::ConfirmationFailed => f.write_str("V2 key confirmation has permanently failed"),
             Self::ProtocolAuthentication(error) => {
                 write!(f, "V2 session offer authentication failed: {error}")
             }
@@ -330,6 +351,8 @@ impl SessionHandshakeV2 {
         let session_id = transcript_digest;
 
         Ok(SessionKeyMaterialV2 {
+            role: self.role,
+            protocol_version: self.protocol_version,
             session_id,
             transcript_digest,
             confirmation_i2r,
@@ -428,12 +451,347 @@ impl SessionHandshakeV2 {
 /// Secret session key material. This type and its fields remain crate-private
 /// so application and transport callers cannot obtain raw session keys.
 pub(crate) struct SessionKeyMaterialV2 {
+    pub(crate) role: SessionRoleV2,
+    pub(crate) protocol_version: u16,
     pub(crate) session_id: [u8; 32],
     pub(crate) transcript_digest: [u8; 32],
     pub(crate) confirmation_i2r: Zeroizing<[u8; 32]>,
     pub(crate) confirmation_r2i: Zeroizing<[u8; 32]>,
     pub(crate) application_i2r: Zeroizing<[u8; 32]>,
     pub(crate) application_r2i: Zeroizing<[u8; 32]>,
+}
+
+/// The protocol stage carried by a V2 key confirmation message.
+///
+/// Fixed discriminants are part of the canonical authenticated encoding.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum ConfirmationStageV2 {
+    InitiatorStage1 = 1,
+    ResponderStage2 = 2,
+    InitiatorStage3 = 3,
+}
+
+/// Public transport representation of a V2 key confirmation message.
+///
+/// The tag authenticates the session identifier, transcript digest,
+/// protocol version, sender role, and confirmation stage.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct KeyConfirmationMessageV2 {
+    pub version: u16,
+    pub session_id: [u8; 32],
+    pub transcript_digest: [u8; 32],
+    pub sender_role: SessionRoleV2,
+    pub stage: ConfirmationStageV2,
+    pub tag: [u8; 32],
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum ConfirmationPhaseV2 {
+    InitiatorReady,
+    InitiatorAwaitingStage2,
+    InitiatorAwaitingStage3Submission,
+    ResponderAwaitingStage1,
+    ResponderAwaitingStage3,
+    Confirmed,
+    Failed,
+}
+
+/// Confirmation-only state for one derived V2 session.
+///
+/// This consumes the complete key material. Application keys are dropped
+/// and are never stored in or exposed through this confirmation object.
+pub(crate) struct KeyConfirmationStateV2 {
+    role: SessionRoleV2,
+    protocol_version: u16,
+    session_id: [u8; 32],
+    transcript_digest: [u8; 32],
+    confirmation_i2r: Zeroizing<[u8; 32]>,
+    confirmation_r2i: Zeroizing<[u8; 32]>,
+    phase: ConfirmationPhaseV2,
+}
+
+impl KeyConfirmationStateV2 {
+    pub(crate) fn new(material: SessionKeyMaterialV2) -> Self {
+        let SessionKeyMaterialV2 {
+            role,
+            protocol_version,
+            session_id,
+            transcript_digest,
+            confirmation_i2r,
+            confirmation_r2i,
+            ..
+        } = material;
+
+        let phase = match role {
+            SessionRoleV2::Initiator => ConfirmationPhaseV2::InitiatorReady,
+            SessionRoleV2::Responder => ConfirmationPhaseV2::ResponderAwaitingStage1,
+        };
+
+        Self {
+            role,
+            protocol_version,
+            session_id,
+            transcript_digest,
+            confirmation_i2r,
+            confirmation_r2i,
+            phase,
+        }
+    }
+
+    /// Generate initiator stage 1.
+    ///
+    /// The initiator is not confirmed by generating this message.
+    pub(crate) fn start_initiator_confirmation(
+        &mut self,
+    ) -> Result<KeyConfirmationMessageV2, SessionErrorV2> {
+        if self.phase == ConfirmationPhaseV2::Failed {
+            return Err(SessionErrorV2::ConfirmationFailed);
+        }
+
+        if self.role != SessionRoleV2::Initiator
+            || self.phase != ConfirmationPhaseV2::InitiatorReady
+        {
+            return self.fail(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        let message = match self.create_message(
+            SessionRoleV2::Initiator,
+            ConfirmationStageV2::InitiatorStage1,
+            &self.confirmation_i2r,
+        ) {
+            Ok(message) => message,
+            Err(error) => return self.fail(error),
+        };
+
+        self.phase = ConfirmationPhaseV2::InitiatorAwaitingStage2;
+        Ok(message)
+    }
+
+    /// Verify initiator stage 1 and generate responder stage 2.
+    pub(crate) fn process_responder_stage1(
+        &mut self,
+        message: &KeyConfirmationMessageV2,
+    ) -> Result<KeyConfirmationMessageV2, SessionErrorV2> {
+        if self.phase == ConfirmationPhaseV2::Failed {
+            return Err(SessionErrorV2::ConfirmationFailed);
+        }
+
+        if self.role != SessionRoleV2::Responder
+            || self.phase != ConfirmationPhaseV2::ResponderAwaitingStage1
+        {
+            return self.fail(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        if let Err(error) = self.verify_message(
+            message,
+            SessionRoleV2::Initiator,
+            ConfirmationStageV2::InitiatorStage1,
+            &self.confirmation_i2r,
+        ) {
+            return self.fail(error);
+        }
+
+        let response = match self.create_message(
+            SessionRoleV2::Responder,
+            ConfirmationStageV2::ResponderStage2,
+            &self.confirmation_r2i,
+        ) {
+            Ok(message) => message,
+            Err(error) => return self.fail(error),
+        };
+
+        self.phase = ConfirmationPhaseV2::ResponderAwaitingStage3;
+        Ok(response)
+    }
+
+    /// Verify responder stage 2 and generate initiator stage 3.
+    ///
+    /// Generating stage 3 does not confirm the initiator. The trusted
+    /// transport integration must subsequently report successful ordered
+    /// submission through `mark_initiator_stage3_submitted`.
+    pub(crate) fn process_initiator_stage2(
+        &mut self,
+        message: &KeyConfirmationMessageV2,
+    ) -> Result<KeyConfirmationMessageV2, SessionErrorV2> {
+        if self.phase == ConfirmationPhaseV2::Failed {
+            return Err(SessionErrorV2::ConfirmationFailed);
+        }
+
+        if self.role != SessionRoleV2::Initiator
+            || self.phase != ConfirmationPhaseV2::InitiatorAwaitingStage2
+        {
+            return self.fail(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        if let Err(error) = self.verify_message(
+            message,
+            SessionRoleV2::Responder,
+            ConfirmationStageV2::ResponderStage2,
+            &self.confirmation_r2i,
+        ) {
+            return self.fail(error);
+        }
+
+        let acknowledgement = match self.create_message(
+            SessionRoleV2::Initiator,
+            ConfirmationStageV2::InitiatorStage3,
+            &self.confirmation_i2r,
+        ) {
+            Ok(message) => message,
+            Err(error) => return self.fail(error),
+        };
+
+        self.phase = ConfirmationPhaseV2::InitiatorAwaitingStage3Submission;
+        Ok(acknowledgement)
+    }
+
+    /// Verify initiator stage 3. The responder is confirmed only after
+    /// this final message has been authenticated.
+    pub(crate) fn process_responder_stage3(
+        &mut self,
+        message: &KeyConfirmationMessageV2,
+    ) -> Result<(), SessionErrorV2> {
+        if self.phase == ConfirmationPhaseV2::Failed {
+            return Err(SessionErrorV2::ConfirmationFailed);
+        }
+
+        if self.role != SessionRoleV2::Responder
+            || self.phase != ConfirmationPhaseV2::ResponderAwaitingStage3
+        {
+            return self.fail(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        if let Err(error) = self.verify_message(
+            message,
+            SessionRoleV2::Initiator,
+            ConfirmationStageV2::InitiatorStage3,
+            &self.confirmation_i2r,
+        ) {
+            return self.fail(error);
+        }
+
+        self.phase = ConfirmationPhaseV2::Confirmed;
+        Ok(())
+    }
+
+    /// Record successful ordered submission of initiator stage 3.
+    ///
+    /// This method is crate-private so an external caller cannot establish
+    /// the initiator merely by claiming that submission succeeded.
+    /// Transport integration must call it only after its ordered-send
+    /// operation has returned success.
+    pub(crate) fn mark_initiator_stage3_submitted(&mut self) -> Result<(), SessionErrorV2> {
+        if self.phase == ConfirmationPhaseV2::Failed {
+            return Err(SessionErrorV2::ConfirmationFailed);
+        }
+
+        if self.role != SessionRoleV2::Initiator
+            || self.phase != ConfirmationPhaseV2::InitiatorAwaitingStage3Submission
+        {
+            return self.fail(SessionErrorV2::InvalidConfirmationState);
+        }
+
+        self.phase = ConfirmationPhaseV2::Confirmed;
+        Ok(())
+    }
+
+    pub(crate) const fn is_confirmed(&self) -> bool {
+        matches!(self.phase, ConfirmationPhaseV2::Confirmed)
+    }
+
+    fn create_message(
+        &self,
+        sender_role: SessionRoleV2,
+        stage: ConfirmationStageV2,
+        confirmation_key: &[u8; 32],
+    ) -> Result<KeyConfirmationMessageV2, SessionErrorV2> {
+        let input = confirmation_mac_input(
+            self.protocol_version,
+            &self.session_id,
+            &self.transcript_digest,
+            sender_role,
+            stage,
+        );
+
+        // AWS-LC's public Key constructor can panic if its internal HMAC
+        // context cannot be initialized. This backend limitation was
+        // explicitly accepted for WP4.
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &confirmation_key[..]);
+
+        // Tags are public authenticators, not secret key material.
+        let mut tag = [0u8; 32];
+        hmac::sign_to_buffer(&key, &input, &mut tag)
+            .map_err(|_| SessionErrorV2::ConfirmationCryptoFailed)?;
+
+        Ok(KeyConfirmationMessageV2 {
+            version: self.protocol_version,
+            session_id: self.session_id,
+            transcript_digest: self.transcript_digest,
+            sender_role,
+            stage,
+            tag,
+        })
+    }
+
+    fn verify_message(
+        &self,
+        message: &KeyConfirmationMessageV2,
+        expected_role: SessionRoleV2,
+        expected_stage: ConfirmationStageV2,
+        confirmation_key: &[u8; 32],
+    ) -> Result<(), SessionErrorV2> {
+        if message.version != self.protocol_version
+            || message.session_id != self.session_id
+            || message.transcript_digest != self.transcript_digest
+            || message.sender_role != expected_role
+            || message.stage != expected_stage
+        {
+            return Err(SessionErrorV2::InvalidConfirmationMessage);
+        }
+
+        let input = confirmation_mac_input(
+            message.version,
+            &message.session_id,
+            &message.transcript_digest,
+            message.sender_role,
+            message.stage,
+        );
+
+        let key = hmac::Key::new(hmac::HMAC_SHA256, &confirmation_key[..]);
+
+        hmac::verify(&key, &input, &message.tag).map_err(|_| SessionErrorV2::InvalidConfirmationTag)
+    }
+
+    fn fail<T>(&mut self, error: SessionErrorV2) -> Result<T, SessionErrorV2> {
+        self.phase = ConfirmationPhaseV2::Failed;
+        Err(error)
+    }
+}
+
+fn confirmation_mac_input(
+    version: u16,
+    session_id: &[u8; 32],
+    transcript_digest: &[u8; 32],
+    sender_role: SessionRoleV2,
+    stage: ConfirmationStageV2,
+) -> Vec<u8> {
+    let mut input = Vec::with_capacity(KEY_CONFIRMATION_DOMAIN_V2.len() + 68);
+
+    append_length_prefixed(&mut input, KEY_CONFIRMATION_DOMAIN_V2);
+    input.extend_from_slice(&version.to_be_bytes());
+    input.extend_from_slice(session_id);
+    input.extend_from_slice(transcript_digest);
+
+    let role_byte = match sender_role {
+        SessionRoleV2::Initiator => 1,
+        SessionRoleV2::Responder => 2,
+    };
+
+    input.push(role_byte);
+    input.push(stage as u8);
+
+    input
 }
 
 fn append_length_prefixed(output: &mut Vec<u8>, value: &[u8]) {
@@ -802,6 +1160,260 @@ mod tests {
             state.accept_peer_offer(peer_offer),
             Err(SessionErrorV2::DuplicatePeerOffer)
         ));
+    }
+
+    fn paired_confirmation_states() -> (KeyConfirmationStateV2, KeyConfirmationStateV2) {
+        let (mut initiator_state, initiator_offer, mut responder_state, responder_offer) =
+            paired_sessions();
+
+        initiator_state.accept_peer_offer(responder_offer).unwrap();
+        responder_state.accept_peer_offer(initiator_offer).unwrap();
+
+        let initiator_keys = initiator_state.derive_key_material().unwrap();
+        let responder_keys = responder_state.derive_key_material().unwrap();
+
+        (
+            KeyConfirmationStateV2::new(initiator_keys),
+            KeyConfirmationStateV2::new(responder_keys),
+        )
+    }
+
+    fn responder_stage2(
+        initiator: &mut KeyConfirmationStateV2,
+        responder: &mut KeyConfirmationStateV2,
+    ) -> KeyConfirmationMessageV2 {
+        let stage1 = initiator.start_initiator_confirmation().unwrap();
+        responder.process_responder_stage1(&stage1).unwrap()
+    }
+
+    #[test]
+    fn completes_three_message_confirmation_for_both_roles() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        assert!(!initiator.is_confirmed());
+        assert!(!responder.is_confirmed());
+
+        let stage1 = initiator.start_initiator_confirmation().unwrap();
+        assert!(!initiator.is_confirmed());
+
+        let stage2 = responder.process_responder_stage1(&stage1).unwrap();
+        assert!(!responder.is_confirmed());
+
+        let stage3 = initiator.process_initiator_stage2(&stage2).unwrap();
+        assert!(!initiator.is_confirmed());
+
+        initiator.mark_initiator_stage3_submitted().unwrap();
+        assert!(initiator.is_confirmed());
+
+        responder.process_responder_stage3(&stage3).unwrap();
+        assert!(responder.is_confirmed());
+    }
+
+    #[test]
+    fn initiator_is_not_confirmed_until_stage3_submission_succeeds() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage2 = responder_stage2(&mut initiator, &mut responder);
+        let _stage3 = initiator.process_initiator_stage2(&stage2).unwrap();
+
+        assert!(!initiator.is_confirmed());
+
+        initiator.mark_initiator_stage3_submitted().unwrap();
+        assert!(initiator.is_confirmed());
+    }
+
+    #[test]
+    fn responder_is_not_confirmed_until_stage3_is_verified() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage1 = initiator.start_initiator_confirmation().unwrap();
+        let _stage2 = responder.process_responder_stage1(&stage1).unwrap();
+
+        assert!(!responder.is_confirmed());
+    }
+
+    #[test]
+    fn rejects_modified_confirmation_tag_and_fails_terminally() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage1 = initiator.start_initiator_confirmation().unwrap();
+        stage1.tag[0] ^= 1;
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationTag)
+        ));
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::ConfirmationFailed)
+        ));
+    }
+
+    #[test]
+    fn rejects_modified_confirmation_session_id() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage1 = initiator.start_initiator_confirmation().unwrap();
+        stage1.session_id[0] ^= 1;
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+    }
+
+    #[test]
+    fn rejects_modified_confirmation_transcript_digest() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage1 = initiator.start_initiator_confirmation().unwrap();
+        stage1.transcript_digest[0] ^= 1;
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_confirmation_sender_role() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage1 = initiator.start_initiator_confirmation().unwrap();
+        stage1.sender_role = SessionRoleV2::Responder;
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_confirmation_stage() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage1 = initiator.start_initiator_confirmation().unwrap();
+        stage1.stage = ConfirmationStageV2::InitiatorStage3;
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+    }
+
+    #[test]
+    fn rejects_wrong_confirmation_protocol_version() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage1 = initiator.start_initiator_confirmation().unwrap();
+        stage1.version = stage1.version.wrapping_add(1);
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+    }
+
+    #[test]
+    fn rejects_stage2_before_initiator_stage1() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage2 = responder_stage2(&mut initiator, &mut responder);
+
+        let (mut fresh_initiator, _fresh_responder) = paired_confirmation_states();
+
+        assert!(matches!(
+            fresh_initiator.process_initiator_stage2(&stage2),
+            Err(SessionErrorV2::InvalidConfirmationState)
+        ));
+
+        assert!(!fresh_initiator.is_confirmed());
+    }
+
+    #[test]
+    fn rejects_duplicate_responder_stage1() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage1 = initiator.start_initiator_confirmation().unwrap();
+
+        responder.process_responder_stage1(&stage1).unwrap();
+
+        assert!(matches!(
+            responder.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationState)
+        ));
+
+        assert!(matches!(
+            responder.process_responder_stage3(&stage1),
+            Err(SessionErrorV2::ConfirmationFailed)
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_initiator_stage2() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage2 = responder_stage2(&mut initiator, &mut responder);
+
+        initiator.process_initiator_stage2(&stage2).unwrap();
+
+        assert!(matches!(
+            initiator.process_initiator_stage2(&stage2),
+            Err(SessionErrorV2::InvalidConfirmationState)
+        ));
+    }
+
+    #[test]
+    fn rejects_duplicate_responder_stage3() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage2 = responder_stage2(&mut initiator, &mut responder);
+        let stage3 = initiator.process_initiator_stage2(&stage2).unwrap();
+
+        responder.process_responder_stage3(&stage3).unwrap();
+        assert!(responder.is_confirmed());
+
+        assert!(matches!(
+            responder.process_responder_stage3(&stage3),
+            Err(SessionErrorV2::InvalidConfirmationState)
+        ));
+
+        assert!(!responder.is_confirmed());
+    }
+
+    #[test]
+    fn rejects_confirmation_message_from_another_session() {
+        let (mut initiator_a, _responder_a) = paired_confirmation_states();
+        let (_initiator_b, mut responder_b) = paired_confirmation_states();
+
+        let stage1 = initiator_a.start_initiator_confirmation().unwrap();
+
+        assert!(matches!(
+            responder_b.process_responder_stage1(&stage1),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+
+        assert!(!responder_b.is_confirmed());
+    }
+
+    #[test]
+    fn failed_initiator_submission_cannot_be_retried_as_confirmation() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage2 = responder_stage2(&mut initiator, &mut responder);
+        let _stage3 = initiator.process_initiator_stage2(&stage2).unwrap();
+
+        initiator
+            .fail::<()>(SessionErrorV2::ConfirmationCryptoFailed)
+            .unwrap_err();
+
+        assert!(matches!(
+            initiator.mark_initiator_stage3_submitted(),
+            Err(SessionErrorV2::ConfirmationFailed)
+        ));
+
+        assert!(!initiator.is_confirmed());
     }
 
     #[test]
