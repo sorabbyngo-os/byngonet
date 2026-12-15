@@ -15,17 +15,15 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::encrypted_storage::{
     EncryptedStorageError, StoragePurpose, decrypt as decrypt_storage, encrypt as encrypt_storage,
 };
+use crate::identity_migration_storage::{ActiveIdentityMarker, MigrationJournal, digest_v2_record};
 use crate::identity_statement::{IDENTITY_STATEMENT_LENGTH, IdentityStatement};
-use crate::identity_migration_storage::{
-    ActiveIdentityMarker, digest_v2_record,
-};
-use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::identity_transition::{IDENTITY_TRANSITION_LENGTH, IdentityTransition};
 use crate::mapping::CountryMapping;
 use crate::persistent_identity::{
     PERSISTENT_IDENTITY_RECORD_LENGTH, PersistentIdentity, PersistentIdentityError,
     PreparedIdentityTransition,
 };
+use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::storage_key::{STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProviderError};
 
 const IDENTITY_FILE: &str = "identity.record";
@@ -58,6 +56,7 @@ pub enum SecureStoreError {
     PendingMigration,
     InvalidMigrationJournal,
     InvalidActiveIdentityMarker,
+    InvalidV2IdentityRecord,
     OrphanedV2Identity,
     MigrationIdentityMismatch,
     V2IdentityActive,
@@ -90,6 +89,7 @@ impl std::fmt::Display for SecureStoreError {
             }
             Self::InvalidMigrationJournal => write!(f, "identity migration journal is invalid"),
             Self::InvalidActiveIdentityMarker => write!(f, "active identity marker is invalid"),
+            Self::InvalidV2IdentityRecord => write!(f, "V2 identity record is invalid"),
             Self::OrphanedV2Identity => write!(
                 f,
                 "a V2 identity record exists without an active marker or migration journal"
@@ -390,6 +390,16 @@ impl SecureIdentityStore {
         })
     }
 
+    /// Return the validated filesystem-level identity artifact configuration.
+    ///
+    /// This classifies artifact presence and safety. Callers still validate
+    /// encrypted contents before trusting or recovering an artifact.
+    fn identity_artifact_configuration(
+        &self,
+    ) -> Result<IdentityArtifactConfiguration, SecureStoreError> {
+        self.inspect_identity_artifacts()?.classify()
+    }
+
     /// Confirm that no identity exists before allowing first-time key creation.
     fn ensure_identity_absent(&self) -> Result<(), SecureStoreError> {
         match openat(
@@ -571,6 +581,31 @@ impl SecureIdentityStore {
             .map_err(SecureStoreError::InvalidRecord)
     }
 
+    /// Load and validate the pending V1-to-V2 migration journal.
+    ///
+    /// The journal must describe the currently stored V1 identity.
+    /// This method is read-only and never activates V2.
+    fn load_validated_migration_journal(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<MigrationJournal, SecureStoreError> {
+        let journal_bytes = self.read_encrypted_artifact(
+            MIGRATION_JOURNAL_FILE,
+            StoragePurpose::IdentityMigrationJournal,
+        )?;
+
+        let journal = MigrationJournal::decode(&journal_bytes, mapping)
+            .map_err(|_| SecureStoreError::InvalidMigrationJournal)?;
+
+        let v1_identity = self.load_identity_without_recovery(mapping)?;
+
+        if v1_identity.statement().to_bytes() != journal.v1_statement().to_bytes() {
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        Ok(journal)
+    }
+
     /// Load and validate the protected V2 identity record.
     ///
     /// This does not make V2 active. Activation is established separately
@@ -578,13 +613,10 @@ impl SecureIdentityStore {
     fn load_v2_identity_without_activation(
         &self,
     ) -> Result<(PersistentIdentityV2, Zeroizing<Vec<u8>>), SecureStoreError> {
-        let record = self.read_encrypted_artifact(
-            IDENTITY_V2_FILE,
-            StoragePurpose::IdentityV2,
-        )?;
+        let record = self.read_encrypted_artifact(IDENTITY_V2_FILE, StoragePurpose::IdentityV2)?;
 
         let identity = PersistentIdentityV2::from_record_bytes(&record)
-            .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
+            .map_err(|_| SecureStoreError::InvalidV2IdentityRecord)?;
 
         Ok((identity, record))
     }
@@ -598,30 +630,26 @@ impl SecureIdentityStore {
         &self,
         mapping: &CountryMapping,
     ) -> Result<PersistentIdentityV2, SecureStoreError> {
-        let marker_bytes = self.read_encrypted_artifact(
-            ACTIVE_IDENTITY_FILE,
-            StoragePurpose::ActiveIdentityMarker,
-        )?;
+        let marker_bytes = self
+            .read_encrypted_artifact(ACTIVE_IDENTITY_FILE, StoragePurpose::ActiveIdentityMarker)?;
 
         let marker = ActiveIdentityMarker::decode(&marker_bytes, mapping)
             .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
 
         let v1_identity = self.load_identity_without_recovery(mapping)?;
 
-        if v1_identity.statement().to_bytes()
-            != marker.v1_statement().to_bytes()
-        {
+        if v1_identity.statement().to_bytes() != marker.v1_statement().to_bytes() {
             return Err(SecureStoreError::MigrationIdentityMismatch);
         }
 
-        let (v2_identity, v2_record) =
-            self.load_v2_identity_without_activation()?;
+        let (v2_identity, v2_record) = self.load_v2_identity_without_activation()?;
 
         if v2_identity.statement() != marker.v2_statement() {
             return Err(SecureStoreError::MigrationIdentityMismatch);
         }
 
-        marker.proof()
+        marker
+            .proof()
             .verify(marker.v1_statement(), marker.v2_statement())
             .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
 
@@ -663,6 +691,39 @@ impl SecureIdentityStore {
         )?;
 
         sync_directory(&self.directory).map_err(|error| {
+            SecureStoreError::RemovalDurabilityUnconfirmed(std::io::Error::from(error))
+        })?;
+
+        Ok(())
+    }
+
+    /// Remove the V1-to-V2 migration journal after validating the artifact.
+    ///
+    /// The journal contains sensitive migration material. Validate the
+    /// opened file before unlinking it, then durably publish the removal.
+    fn remove_migration_journal(&self) -> Result<(), SecureStoreError> {
+        let fd = match openat(
+            self.directory.as_fd(),
+            MIGRATION_JOURNAL_FILE,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => fd,
+            Err(rustix::io::Errno::NOENT) => return Ok(()),
+            Err(error) => return Err(SecureStoreError::from(error)),
+        };
+
+        let file = File::from(fd);
+        Self::validate_file(&file)?;
+        drop(file);
+
+        unlinkat(
+            self.directory.as_fd(),
+            MIGRATION_JOURNAL_FILE,
+            rustix::fs::AtFlags::empty(),
+        )?;
+
+        fsync(&self.directory).map_err(|error| {
             SecureStoreError::RemovalDurabilityUnconfirmed(std::io::Error::from(error))
         })?;
 
@@ -716,7 +777,20 @@ impl SecureIdentityStore {
     /// Load the existing identity, completing a validated pending transition
     /// before returning it. Missing and corrupt records are never regenerated.
     pub fn load(&self, mapping: &CountryMapping) -> Result<PersistentIdentity, SecureStoreError> {
-        self.recover_pending_transition(mapping)?;
+        match self.identity_artifact_configuration()? {
+            IdentityArtifactConfiguration::Empty | IdentityArtifactConfiguration::V1Active => {}
+            IdentityArtifactConfiguration::V1TransitionPending => {
+                self.recover_pending_transition(mapping)?;
+            }
+            IdentityArtifactConfiguration::MigrationPending => {
+                return Err(SecureStoreError::PendingMigration);
+            }
+            IdentityArtifactConfiguration::V2Active
+            | IdentityArtifactConfiguration::V2ActiveCleanupPending => {
+                return Err(SecureStoreError::V2IdentityActive);
+            }
+        }
+
         self.load_identity_without_recovery(mapping)
     }
 
@@ -730,6 +804,20 @@ impl SecureIdentityStore {
         prepared: &PreparedIdentityTransition,
         mapping: &CountryMapping,
     ) -> Result<(), SecureStoreError> {
+        match self.identity_artifact_configuration()? {
+            IdentityArtifactConfiguration::Empty | IdentityArtifactConfiguration::V1Active => {}
+            IdentityArtifactConfiguration::V1TransitionPending => {
+                return Err(SecureStoreError::PendingTransition);
+            }
+            IdentityArtifactConfiguration::MigrationPending => {
+                return Err(SecureStoreError::PendingMigration);
+            }
+            IdentityArtifactConfiguration::V2Active
+            | IdentityArtifactConfiguration::V2ActiveCleanupPending => {
+                return Err(SecureStoreError::V2IdentityActive);
+            }
+        }
+
         self.ensure_no_pending_journal()?;
 
         let stored_current = self.load_identity_without_recovery(mapping)?;
@@ -782,6 +870,23 @@ impl SecureIdentityStore {
     /// Create the first identity atomically. This operation never overwrites
     /// an existing identity record.
     pub fn create_new(&self, identity: &PersistentIdentity) -> Result<(), SecureStoreError> {
+        match self.identity_artifact_configuration()? {
+            IdentityArtifactConfiguration::Empty => {}
+            IdentityArtifactConfiguration::V1Active => {
+                return Err(SecureStoreError::AlreadyExists);
+            }
+            IdentityArtifactConfiguration::V1TransitionPending => {
+                return Err(SecureStoreError::PendingTransition);
+            }
+            IdentityArtifactConfiguration::MigrationPending => {
+                return Err(SecureStoreError::PendingMigration);
+            }
+            IdentityArtifactConfiguration::V2Active
+            | IdentityArtifactConfiguration::V2ActiveCleanupPending => {
+                return Err(SecureStoreError::V2IdentityActive);
+            }
+        }
+
         self.ensure_no_pending_journal()?;
         self.ensure_identity_absent()?;
 
@@ -1845,6 +1950,130 @@ mod tests {
             Err(SecureStoreError::EncryptedStorage(
                 EncryptedStorageError::AuthenticationFailed
             ))
+        ));
+    }
+
+    #[test]
+    fn loads_validated_encrypted_migration_journal() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let v1_statement = store
+            .load_identity_without_recovery(&mapping)
+            .unwrap()
+            .statement()
+            .clone();
+
+        let migration = identity.migrate_to_v2(1_800_000_700_000).unwrap();
+        let v2_record = migration.identity().to_record_bytes();
+
+        let journal_bytes = MigrationJournal::encode(
+            &v1_statement,
+            migration.identity().statement(),
+            migration.proof(),
+            &v2_record,
+        )
+        .unwrap();
+
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                &journal_bytes,
+            )
+            .unwrap();
+
+        let loaded = store.load_validated_migration_journal(&mapping).unwrap();
+
+        assert_eq!(loaded.v1_statement().to_bytes(), v1_statement.to_bytes());
+        assert_eq!(
+            loaded.v2_statement().to_bytes(),
+            migration.identity().statement().to_bytes()
+        );
+        assert_eq!(loaded.v2_record(), v2_record.as_slice());
+    }
+
+    #[test]
+    fn missing_migration_journal_returns_not_found() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        assert!(matches!(
+            store.load_validated_migration_journal(&mapping),
+            Err(SecureStoreError::Io(error))
+                if error.kind() == std::io::ErrorKind::NotFound
+        ));
+    }
+
+    #[test]
+    fn rejects_malformed_encrypted_migration_journal() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                b"invalid migration journal",
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.load_validated_migration_journal(&mapping),
+            Err(SecureStoreError::InvalidMigrationJournal)
+        ));
+    }
+
+    #[test]
+    fn rejects_migration_journal_for_different_v1_identity() {
+        let directory = TestDirectory::new();
+        let (mapping, stored_identity) = fixture();
+        let (_, different_identity) = fixture();
+
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&stored_identity).unwrap();
+
+        let different_v1_statement = different_identity.statement().clone();
+        let migration = different_identity.migrate_to_v2(1_800_000_800_000).unwrap();
+        let v2_record = migration.identity().to_record_bytes();
+
+        let journal_bytes = MigrationJournal::encode(
+            &different_v1_statement,
+            migration.identity().statement(),
+            migration.proof(),
+            &v2_record,
+        )
+        .unwrap();
+
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                &journal_bytes,
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.load_validated_migration_journal(&mapping),
+            Err(SecureStoreError::MigrationIdentityMismatch)
         ));
     }
 
