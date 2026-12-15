@@ -1303,6 +1303,34 @@ mod tests {
         (mapping, identity)
     }
 
+    fn install_test_migration_journal(store: &SecureIdentityStore, mapping: &CountryMapping) {
+        let v1_identity = store
+            .load_identity_without_recovery(mapping)
+            .expect("load V1 identity for migration fixture");
+        let v1_statement = v1_identity.statement().clone();
+
+        let migration = v1_identity
+            .migrate_to_v2(1_800_000_700_000)
+            .expect("prepare V2 migration fixture");
+        let v2_record = migration.identity().to_record_bytes();
+
+        let journal_bytes = MigrationJournal::encode(
+            &v1_statement,
+            migration.identity().statement(),
+            migration.proof(),
+            &v2_record,
+        )
+        .expect("encode migration journal fixture");
+
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                &journal_bytes,
+            )
+            .expect("publish migration journal fixture");
+    }
+
     #[test]
     fn artifact_exists_distinguishes_missing_and_safe_files() {
         let directory = TestDirectory::new();
@@ -2075,6 +2103,82 @@ mod tests {
             store.load_validated_migration_journal(&mapping),
             Err(SecureStoreError::MigrationIdentityMismatch)
         ));
+    }
+
+    #[test]
+    fn load_refuses_to_bypass_pending_v1_to_v2_migration() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        assert!(matches!(
+            store.load(&mapping),
+            Err(SecureStoreError::PendingMigration)
+        ));
+
+        let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+        assert_eq!(unchanged.statement(), identity.statement());
+        assert!(directory.path().join(MIGRATION_JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn create_new_refuses_to_overwrite_during_pending_migration() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let (_, another_identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        assert!(matches!(
+            store.create_new(&another_identity),
+            Err(SecureStoreError::PendingMigration)
+        ));
+
+        let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+        assert_eq!(unchanged.statement(), identity.statement());
+        assert!(directory.path().join(MIGRATION_JOURNAL_FILE).exists());
+    }
+
+    #[test]
+    fn transition_identity_refuses_to_run_during_pending_migration() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        let country = CountryCode::parse("UG").unwrap();
+        let prepared = identity
+            .prepare_transition(
+                Continent::Africa,
+                Some(country),
+                &mapping,
+                1_800_000_640_000,
+            )
+            .unwrap();
+
+        install_test_migration_journal(&store, &mapping);
+
+        assert!(matches!(
+            store.transition_identity(&identity, &prepared, &mapping),
+            Err(SecureStoreError::PendingMigration)
+        ));
+
+        let unchanged = store.load_identity_without_recovery(&mapping).unwrap();
+        assert_eq!(unchanged.statement(), identity.statement());
+        assert!(directory.path().join(MIGRATION_JOURNAL_FILE).exists());
+        assert!(!directory.path().join(JOURNAL_FILE).exists());
     }
 
     fn install_test_journal(
