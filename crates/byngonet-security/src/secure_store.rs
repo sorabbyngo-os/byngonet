@@ -213,6 +213,62 @@ struct IdentityArtifactState {
     active_marker: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum IdentityArtifactConfiguration {
+    Empty,
+    V1Active,
+    V1TransitionPending,
+    MigrationPending,
+    V2Active,
+    V2ActiveCleanupPending,
+}
+
+impl IdentityArtifactState {
+    /// Classify artifact presence without interpreting or trusting file contents.
+    ///
+    /// Content validation and recovery remain the responsibility of the
+    /// corresponding store operations.
+    fn classify(&self) -> Result<IdentityArtifactConfiguration, SecureStoreError> {
+        if self.active_marker {
+            if !self.v1_identity || !self.v2_identity || self.v1_transition {
+                return Err(SecureStoreError::InvalidActiveIdentityMarker);
+            }
+
+            return Ok(if self.migration_journal {
+                IdentityArtifactConfiguration::V2ActiveCleanupPending
+            } else {
+                IdentityArtifactConfiguration::V2Active
+            });
+        }
+
+        if self.migration_journal {
+            if !self.v1_identity || self.v1_transition {
+                return Err(SecureStoreError::MigrationIdentityMismatch);
+            }
+
+            return Ok(IdentityArtifactConfiguration::MigrationPending);
+        }
+
+        if self.v1_transition {
+            if self.v1_identity && !self.v2_identity {
+                return Ok(IdentityArtifactConfiguration::V1TransitionPending);
+            }
+
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        if self.v2_identity {
+            return Err(SecureStoreError::OrphanedV2Identity);
+        }
+
+        if self.v1_identity {
+            return Ok(IdentityArtifactConfiguration::V1Active);
+        }
+
+        Ok(IdentityArtifactConfiguration::Empty)
+    }
+}
+
 pub struct SecureIdentityStore {
     directory: File,
     _lock: File,
@@ -1107,6 +1163,163 @@ mod tests {
         symlink(&target, directory.path().join("linked.record")).unwrap();
 
         assert!(store.artifact_exists("linked.record").is_err());
+    }
+
+    #[test]
+    fn identity_artifact_state_exhaustively_checks_all_combinations() {
+        for mask in 0u8..32 {
+            let state = IdentityArtifactState {
+                v1_identity: mask & 0b00001 != 0,
+                v1_transition: mask & 0b00010 != 0,
+                v2_identity: mask & 0b00100 != 0,
+                migration_journal: mask & 0b01000 != 0,
+                active_marker: mask & 0b10000 != 0,
+            };
+
+            let expected = match mask {
+                0b00000 => Some(IdentityArtifactConfiguration::Empty),
+                0b00001 => Some(IdentityArtifactConfiguration::V1Active),
+                0b00011 => Some(IdentityArtifactConfiguration::V1TransitionPending),
+                0b01001 | 0b01101 => Some(IdentityArtifactConfiguration::MigrationPending),
+                0b10101 => Some(IdentityArtifactConfiguration::V2Active),
+                0b11101 => Some(IdentityArtifactConfiguration::V2ActiveCleanupPending),
+                _ => None,
+            };
+
+            assert_eq!(
+                state.classify().ok(),
+                expected,
+                "unexpected classification for artifact mask {mask:05b}"
+            );
+        }
+    }
+
+    #[test]
+    fn identity_artifact_state_classifies_supported_states() {
+        let cases = [
+            (
+                IdentityArtifactState {
+                    v1_identity: false,
+                    v1_transition: false,
+                    v2_identity: false,
+                    migration_journal: false,
+                    active_marker: false,
+                },
+                IdentityArtifactConfiguration::Empty,
+            ),
+            (
+                IdentityArtifactState {
+                    v1_identity: true,
+                    v1_transition: false,
+                    v2_identity: false,
+                    migration_journal: false,
+                    active_marker: false,
+                },
+                IdentityArtifactConfiguration::V1Active,
+            ),
+            (
+                IdentityArtifactState {
+                    v1_identity: true,
+                    v1_transition: true,
+                    v2_identity: false,
+                    migration_journal: false,
+                    active_marker: false,
+                },
+                IdentityArtifactConfiguration::V1TransitionPending,
+            ),
+            (
+                IdentityArtifactState {
+                    v1_identity: true,
+                    v1_transition: false,
+                    v2_identity: false,
+                    migration_journal: true,
+                    active_marker: false,
+                },
+                IdentityArtifactConfiguration::MigrationPending,
+            ),
+            (
+                IdentityArtifactState {
+                    v1_identity: true,
+                    v1_transition: false,
+                    v2_identity: true,
+                    migration_journal: true,
+                    active_marker: false,
+                },
+                IdentityArtifactConfiguration::MigrationPending,
+            ),
+            (
+                IdentityArtifactState {
+                    v1_identity: true,
+                    v1_transition: false,
+                    v2_identity: true,
+                    migration_journal: false,
+                    active_marker: true,
+                },
+                IdentityArtifactConfiguration::V2Active,
+            ),
+            (
+                IdentityArtifactState {
+                    v1_identity: true,
+                    v1_transition: false,
+                    v2_identity: true,
+                    migration_journal: true,
+                    active_marker: true,
+                },
+                IdentityArtifactConfiguration::V2ActiveCleanupPending,
+            ),
+        ];
+
+        for (state, expected) in cases {
+            assert_eq!(state.classify().unwrap(), expected);
+        }
+    }
+
+    #[test]
+    fn identity_artifact_state_rejects_orphaned_v2_identity() {
+        let state = IdentityArtifactState {
+            v1_identity: true,
+            v1_transition: false,
+            v2_identity: true,
+            migration_journal: false,
+            active_marker: false,
+        };
+
+        assert!(matches!(
+            state.classify(),
+            Err(SecureStoreError::OrphanedV2Identity)
+        ));
+    }
+
+    #[test]
+    fn identity_artifact_state_rejects_active_marker_without_v2() {
+        let state = IdentityArtifactState {
+            v1_identity: true,
+            v1_transition: false,
+            v2_identity: false,
+            migration_journal: false,
+            active_marker: true,
+        };
+
+        assert!(matches!(
+            state.classify(),
+            Err(SecureStoreError::InvalidActiveIdentityMarker)
+        ));
+    }
+
+    #[test]
+    fn identity_artifact_state_rejects_conflicting_journals() {
+        let state = IdentityArtifactState {
+            v1_identity: true,
+            v1_transition: true,
+            v2_identity: false,
+            migration_journal: true,
+            active_marker: false,
+        };
+
+        assert!(matches!(
+            state.classify(),
+            Err(SecureStoreError::MigrationIdentityMismatch)
+        ));
     }
 
     #[test]
