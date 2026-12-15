@@ -8,6 +8,7 @@ license = "MIT"
 
 [dependencies]
 argon2 = { version = "0.5.3", default-features = false, features = ["alloc", "zeroize"] }
+aws-lc-rs = { version = "=1.20.0", default-features = false, features = ["alloc", "non-fips"] }
 getrandom = "0.3"
 sha2 = "0.10"
 serde_json = "1.0"
