@@ -1598,6 +1598,22 @@ mod tests {
         responder.process_responder_stage1(&stage1).unwrap()
     }
 
+    fn confirmed_application_sessions() -> (ApplicationSessionV2, ApplicationSessionV2) {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage1 = initiator.start_initiator_confirmation().unwrap();
+        let stage2 = responder.process_responder_stage1(&stage1).unwrap();
+        let stage3 = initiator.process_initiator_stage2(&stage2).unwrap();
+
+        initiator.mark_initiator_stage3_submitted().unwrap();
+        responder.process_responder_stage3(&stage3).unwrap();
+
+        (
+            initiator.into_application_session().unwrap(),
+            responder.into_application_session().unwrap(),
+        )
+    }
+
     #[test]
     fn completes_three_message_confirmation_for_both_roles() {
         let (mut initiator, mut responder) = paired_confirmation_states();
@@ -1826,6 +1842,209 @@ mod tests {
         ));
 
         assert!(!initiator.is_confirmed());
+    }
+
+    #[test]
+    fn creates_application_sessions_only_after_mutual_confirmation() {
+        let (mut initiator, _responder) = paired_confirmation_states();
+
+        assert!(matches!(
+            initiator.into_application_session(),
+            Err(SessionErrorV2::InvalidConfirmationState)
+        ));
+    }
+
+    #[test]
+    fn application_sessions_exchange_messages_in_both_directions() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let outbound = initiator.encrypt(7, b"initiator payload").unwrap();
+        assert_ne!(outbound.ciphertext, b"initiator payload");
+
+        let (message_type, plaintext) = responder.decrypt(&outbound).unwrap();
+        assert_eq!(message_type, 7);
+        assert_eq!(plaintext, b"initiator payload");
+
+        let reply = responder.encrypt(9, b"responder payload").unwrap();
+        let (message_type, plaintext) = initiator.decrypt(&reply).unwrap();
+        assert_eq!(message_type, 9);
+        assert_eq!(plaintext, b"responder payload");
+    }
+
+    #[test]
+    fn rejects_modified_application_ciphertext_and_fails_terminally() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut message = initiator.encrypt(1, b"authenticated payload").unwrap();
+        message.ciphertext[0] ^= 1;
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::ApplicationCryptoFailed)
+        ));
+        assert!(!responder.is_active());
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::ApplicationSessionFailed)
+        ));
+    }
+
+    #[test]
+    fn rejects_modified_application_message_type() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut message = initiator.encrypt(1, b"payload").unwrap();
+        message.message_type = 2;
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::ApplicationCryptoFailed)
+        ));
+        assert!(!responder.is_active());
+    }
+
+    #[test]
+    fn rejects_modified_application_session_metadata() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut message = initiator.encrypt(1, b"payload").unwrap();
+        message.session_id[0] ^= 1;
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::InvalidApplicationMessage)
+        ));
+        assert!(!responder.is_active());
+    }
+
+    #[test]
+    fn rejects_modified_application_protocol_version() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut message = initiator.encrypt(1, b"payload").unwrap();
+        message.version = message.version.wrapping_add(1);
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::InvalidApplicationMessage)
+        ));
+        assert!(!responder.is_active());
+    }
+
+    #[test]
+    fn rejects_wrong_application_sender_and_recipient() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut wrong_sender = initiator.encrypt(1, b"first").unwrap();
+        wrong_sender.sender_node_id = wrong_sender.recipient_node_id.clone();
+
+        assert!(matches!(
+            responder.decrypt(&wrong_sender),
+            Err(SessionErrorV2::InvalidApplicationMessage)
+        ));
+
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut wrong_recipient = initiator.encrypt(1, b"second").unwrap();
+        wrong_recipient.recipient_node_id = wrong_recipient.sender_node_id.clone();
+
+        assert!(matches!(
+            responder.decrypt(&wrong_recipient),
+            Err(SessionErrorV2::InvalidApplicationMessage)
+        ));
+    }
+
+    #[test]
+    fn rejects_replayed_application_messages() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let message = initiator.encrypt(1, b"one-time payload").unwrap();
+
+        assert!(responder.decrypt(&message).is_ok());
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::ApplicationSequenceMismatch)
+        ));
+        assert!(!responder.is_active());
+    }
+
+    #[test]
+    fn rejects_skipped_application_sequences() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let _first = initiator.encrypt(1, b"first").unwrap();
+        let second = initiator.encrypt(1, b"second").unwrap();
+
+        assert_eq!(second.sequence, 1);
+        assert!(matches!(
+            responder.decrypt(&second),
+            Err(SessionErrorV2::ApplicationSequenceMismatch)
+        ));
+        assert!(!responder.is_active());
+    }
+
+    #[test]
+    fn failed_authentication_does_not_advance_receive_sequence() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let mut message = initiator.encrypt(1, b"payload").unwrap();
+        message.ciphertext[0] ^= 1;
+
+        assert_eq!(responder.receive_sequence, Some(0));
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::ApplicationCryptoFailed)
+        ));
+
+        assert_eq!(responder.receive_sequence, Some(0));
+        assert!(!responder.is_active());
+    }
+
+    #[test]
+    fn closed_application_session_rejects_further_traffic() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        let message = initiator.encrypt(1, b"payload").unwrap();
+        responder.close();
+
+        assert!(!responder.is_active());
+
+        assert!(matches!(
+            responder.decrypt(&message),
+            Err(SessionErrorV2::ApplicationSessionClosed)
+        ));
+
+        assert!(matches!(
+            responder.encrypt(1, b"another payload"),
+            Err(SessionErrorV2::ApplicationSessionClosed)
+        ));
+    }
+
+    #[test]
+    fn application_sequence_exhaustion_is_terminal() {
+        let (mut initiator, _responder) = confirmed_application_sessions();
+
+        initiator.send_sequence = Some(u64::MAX);
+
+        let final_message = initiator.encrypt(1, b"final sequence").unwrap();
+        assert_eq!(final_message.sequence, u64::MAX);
+        assert!(initiator.is_active());
+        assert_eq!(initiator.send_sequence, None);
+
+        assert!(matches!(
+            initiator.encrypt(1, b"must not be sent"),
+            Err(SessionErrorV2::ApplicationSequenceExhausted)
+        ));
+
+        assert!(!initiator.is_active());
+
+        assert!(matches!(
+            initiator.encrypt(1, b"retry"),
+            Err(SessionErrorV2::ApplicationSessionFailed)
+        ));
     }
 
     #[test]
