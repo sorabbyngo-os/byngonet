@@ -26,6 +26,9 @@ use crate::storage_key::{STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProvi
 
 const IDENTITY_FILE: &str = "identity.record";
 const JOURNAL_FILE: &str = "identity.transition";
+const IDENTITY_V2_FILE: &str = "identity.v2.record";
+const MIGRATION_JOURNAL_FILE: &str = "identity.migration";
+const ACTIVE_IDENTITY_FILE: &str = "identity.active";
 const JOURNAL_MAGIC: &[u8; 8] = b"BYNGJNL\0";
 const JOURNAL_VERSION: u32 = 1;
 const JOURNAL_CHECKSUM_LENGTH: usize = 32;
@@ -48,6 +51,12 @@ pub enum SecureStoreError {
     AlreadyExists,
     PendingTransition,
     InvalidJournal,
+    PendingMigration,
+    InvalidMigrationJournal,
+    InvalidActiveIdentityMarker,
+    OrphanedV2Identity,
+    MigrationIdentityMismatch,
+    V2IdentityActive,
     IdentityMismatch,
     InvalidTransition,
     StorageKeyProvider(StorageKeyProviderError),
@@ -72,6 +81,21 @@ impl std::fmt::Display for SecureStoreError {
             Self::AlreadyExists => write!(f, "an identity record already exists"),
             Self::PendingTransition => write!(f, "an identity transition is pending recovery"),
             Self::InvalidJournal => write!(f, "identity transition journal is invalid"),
+            Self::PendingMigration => {
+                write!(f, "a V1-to-V2 identity migration is pending recovery")
+            }
+            Self::InvalidMigrationJournal => write!(f, "identity migration journal is invalid"),
+            Self::InvalidActiveIdentityMarker => write!(f, "active identity marker is invalid"),
+            Self::OrphanedV2Identity => write!(
+                f,
+                "a V2 identity record exists without an active marker or migration journal"
+            ),
+            Self::MigrationIdentityMismatch => {
+                write!(f, "identity migration artifacts do not agree")
+            }
+            Self::V2IdentityActive => {
+                write!(f, "V2 identity is active; the V1-only API cannot load it")
+            }
             Self::IdentityMismatch => {
                 write!(f, "stored identity does not match the requested transition")
             }
@@ -180,6 +204,15 @@ impl Drop for TestKeyProvider {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct IdentityArtifactState {
+    v1_identity: bool,
+    v1_transition: bool,
+    v2_identity: bool,
+    migration_journal: bool,
+    active_marker: bool,
+}
+
 pub struct SecureIdentityStore {
     directory: File,
     _lock: File,
@@ -265,6 +298,38 @@ impl SecureIdentityStore {
             .map_err(SecureStoreError::StorageKeyProvider)
     }
 
+    /// Check whether a named artifact exists and is a safe regular file.
+    /// Only a genuine ENOENT is treated as absence.
+    fn artifact_exists(&self, file_name: &str) -> Result<bool, SecureStoreError> {
+        match openat(
+            self.directory.as_fd(),
+            file_name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        ) {
+            Ok(fd) => {
+                let file = File::from(fd);
+                Self::validate_file(&file)?;
+                Ok(true)
+            }
+            Err(rustix::io::Errno::NOENT) => Ok(false),
+            Err(error) => Err(SecureStoreError::from(error)),
+        }
+    }
+
+    /// Inspect the presence and filesystem safety of all identity artifacts.
+    ///
+    /// This is inventory only; migration-state validity is checked by callers.
+    fn inspect_identity_artifacts(&self) -> Result<IdentityArtifactState, SecureStoreError> {
+        Ok(IdentityArtifactState {
+            v1_identity: self.artifact_exists(IDENTITY_FILE)?,
+            v1_transition: self.artifact_exists(JOURNAL_FILE)?,
+            v2_identity: self.artifact_exists(IDENTITY_V2_FILE)?,
+            migration_journal: self.artifact_exists(MIGRATION_JOURNAL_FILE)?,
+            active_marker: self.artifact_exists(ACTIVE_IDENTITY_FILE)?,
+        })
+    }
+
     /// Confirm that no identity exists before allowing first-time key creation.
     fn ensure_identity_absent(&self) -> Result<(), SecureStoreError> {
         match openat(
@@ -346,6 +411,63 @@ impl SecureIdentityStore {
         let key = self.load_storage_key()?;
         decrypt_storage(&key, StoragePurpose::TransitionJournal, &envelope)
             .map_err(SecureStoreError::EncryptedStorage)
+    }
+
+    /// Read and decrypt a named artifact using its dedicated authenticated
+    /// storage purpose. The caller is responsible for parsing the plaintext.
+    fn read_encrypted_artifact(
+        &self,
+        file_name: &str,
+        purpose: StoragePurpose,
+    ) -> Result<Zeroizing<Vec<u8>>, SecureStoreError> {
+        let fd = openat(
+            self.directory.as_fd(),
+            file_name,
+            OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+            Mode::empty(),
+        )?;
+
+        let file = File::from(fd);
+        Self::validate_file(&file)?;
+
+        let stat = fstat(file.as_fd())?;
+        let file_length =
+            usize::try_from(stat.st_size).map_err(|_| SecureStoreError::UnsafeFile)?;
+
+        if !(ENCRYPTED_ENVELOPE_HEADER_LENGTH + ENCRYPTED_ENVELOPE_TAG_LENGTH
+            ..=MAX_ENCRYPTED_FILE_LENGTH)
+            .contains(&file_length)
+        {
+            return Err(SecureStoreError::UnsafeFile);
+        }
+
+        let mut envelope = Zeroizing::new(vec![0u8; file_length]);
+        let mut reader = &file;
+        reader.read_exact(&mut envelope)?;
+
+        let key = self.load_storage_key()?;
+        decrypt_storage(&key, purpose, &envelope).map_err(SecureStoreError::EncryptedStorage)
+    }
+
+    /// Encrypt and atomically publish a new named artifact. Existing targets
+    /// are never replaced; callers must resolve them through recovery first.
+    fn publish_encrypted_artifact(
+        &self,
+        file_name: &str,
+        purpose: StoragePurpose,
+        plaintext: &[u8],
+    ) -> Result<(), SecureStoreError> {
+        let key = self.load_storage_key()?;
+        let envelope = encrypt_storage(&key, purpose, plaintext)
+            .map_err(SecureStoreError::EncryptedStorage)?;
+        let temporary_name = Self::random_temporary_name("identity-artifact")?;
+
+        self.write_temporary_to(
+            &temporary_name,
+            file_name,
+            RenameFlags::NOREPLACE,
+            &envelope,
+        )
     }
 
     fn load_identity_without_recovery(
@@ -953,6 +1075,112 @@ mod tests {
                 .expect("generate identity");
 
         (mapping, identity)
+    }
+
+    #[test]
+    fn artifact_exists_distinguishes_missing_and_safe_files() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        assert!(!store.artifact_exists("probe.record").unwrap());
+
+        let artifact = directory.path().join("probe.record");
+        fs::write(&artifact, b"test artifact").unwrap();
+        fs::set_permissions(&artifact, fs::Permissions::from_mode(FILE_MODE as u32)).unwrap();
+
+        assert!(store.artifact_exists("probe.record").unwrap());
+    }
+
+    #[test]
+    fn artifact_exists_rejects_symlinks() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        let target = directory.path().join("target");
+        fs::write(&target, b"target").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(FILE_MODE as u32)).unwrap();
+
+        symlink(&target, directory.path().join("linked.record")).unwrap();
+
+        assert!(store.artifact_exists("linked.record").is_err());
+    }
+
+    #[test]
+    fn identity_artifact_inventory_reports_empty_store() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        assert_eq!(
+            store.inspect_identity_artifacts().unwrap(),
+            IdentityArtifactState {
+                v1_identity: false,
+                v1_transition: false,
+                v2_identity: false,
+                migration_journal: false,
+                active_marker: false,
+            }
+        );
+    }
+
+    #[test]
+    fn identity_artifact_inventory_reports_v1_only_store() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        let identity_path = directory.path().join(IDENTITY_FILE);
+        fs::write(&identity_path, b"v1 identity placeholder").unwrap();
+        fs::set_permissions(&identity_path, fs::Permissions::from_mode(FILE_MODE as u32)).unwrap();
+
+        assert_eq!(
+            store.inspect_identity_artifacts().unwrap(),
+            IdentityArtifactState {
+                v1_identity: true,
+                v1_transition: false,
+                v2_identity: false,
+                migration_journal: false,
+                active_marker: false,
+            }
+        );
+    }
+
+    #[test]
+    fn identity_artifact_inventory_reports_all_five_artifacts() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+
+        for file_name in [
+            IDENTITY_FILE,
+            JOURNAL_FILE,
+            IDENTITY_V2_FILE,
+            MIGRATION_JOURNAL_FILE,
+            ACTIVE_IDENTITY_FILE,
+        ] {
+            let artifact_path = directory.path().join(file_name);
+            fs::write(&artifact_path, b"test artifact").unwrap();
+            fs::set_permissions(&artifact_path, fs::Permissions::from_mode(FILE_MODE as u32))
+                .unwrap();
+        }
+
+        assert_eq!(
+            store.inspect_identity_artifacts().unwrap(),
+            IdentityArtifactState {
+                v1_identity: true,
+                v1_transition: true,
+                v2_identity: true,
+                migration_journal: true,
+                active_marker: true,
+            }
+        );
     }
 
     #[test]
