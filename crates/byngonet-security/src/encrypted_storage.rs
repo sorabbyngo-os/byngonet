@@ -36,6 +36,9 @@ pub enum StoragePurpose {
     TransitionJournal = 2,
     AuthorityRecord = 3,
     AuthorityJournal = 4,
+    IdentityV2 = 5,
+    IdentityMigrationJournal = 6,
+    ActiveIdentityMarker = 7,
 }
 
 impl StoragePurpose {
@@ -45,6 +48,9 @@ impl StoragePurpose {
             2 => Ok(Self::TransitionJournal),
             3 => Ok(Self::AuthorityRecord),
             4 => Ok(Self::AuthorityJournal),
+            5 => Ok(Self::IdentityV2),
+            6 => Ok(Self::IdentityMigrationJournal),
+            7 => Ok(Self::ActiveIdentityMarker),
             _ => Err(EncryptedStorageError::InvalidEnvelope),
         }
     }
@@ -413,6 +419,64 @@ mod tests {
         let restored = decrypt(&key, StoragePurpose::AuthorityJournal, &envelope).unwrap();
 
         assert_eq!(&restored[..], plaintext);
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_v2_identity() {
+        let key = test_key();
+        let plaintext = b"v2 identity plaintext";
+
+        let envelope = encrypt(&key, StoragePurpose::IdentityV2, plaintext).unwrap();
+        let restored = decrypt(&key, StoragePurpose::IdentityV2, &envelope).unwrap();
+
+        assert_eq!(&restored[..], plaintext);
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_identity_migration_journal() {
+        let key = test_key();
+        let plaintext = b"identity migration journal plaintext";
+
+        let envelope =
+            encrypt(&key, StoragePurpose::IdentityMigrationJournal, plaintext).unwrap();
+        let restored =
+            decrypt(&key, StoragePurpose::IdentityMigrationJournal, &envelope).unwrap();
+
+        assert_eq!(&restored[..], plaintext);
+    }
+
+    #[test]
+    fn encrypts_and_decrypts_active_identity_marker() {
+        let key = test_key();
+        let plaintext = b"active identity marker plaintext";
+
+        let envelope = encrypt(&key, StoragePurpose::ActiveIdentityMarker, plaintext).unwrap();
+        let restored = decrypt(&key, StoragePurpose::ActiveIdentityMarker, &envelope).unwrap();
+
+        assert_eq!(&restored[..], plaintext);
+    }
+
+    #[test]
+    fn rejects_substitution_between_new_identity_purposes() {
+        let key = test_key();
+        let purposes = [
+            StoragePurpose::IdentityV2,
+            StoragePurpose::IdentityMigrationJournal,
+            StoragePurpose::ActiveIdentityMarker,
+        ];
+
+        for (index, purpose) in purposes.iter().enumerate() {
+            let envelope = encrypt(&key, *purpose, b"purpose-bound data").unwrap();
+
+            for (other_index, other_purpose) in purposes.iter().enumerate() {
+                if index != other_index {
+                    assert_eq!(
+                        decrypt(&key, *other_purpose, &envelope),
+                        Err(EncryptedStorageError::PurposeMismatch)
+                    );
+                }
+            }
+        }
     }
 
     #[test]

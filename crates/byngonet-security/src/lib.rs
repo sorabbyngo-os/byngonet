@@ -16,6 +16,7 @@ pub mod mapping;
 pub mod node_id;
 pub mod node_id_v2;
 pub mod identity_migration;
+mod identity_migration_storage;
 pub mod persistent_identity;
 pub mod persistent_identity_v2;
 pub mod protocol_auth;
