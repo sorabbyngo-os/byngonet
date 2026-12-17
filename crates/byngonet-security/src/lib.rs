@@ -61,7 +61,7 @@ pub use storage_key::{STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProvider
 
 pub mod secure_store;
 pub use authority_store::{AuthorityStore, AuthorityStoreError};
-pub use secure_store::{SecureIdentityStore, SecureStoreError};
+pub use secure_store::{ActiveIdentity, SecureIdentityStore, SecureStoreError};
 
 pub use session::{
     SecureSession, SessionError as SessionCryptoError, SessionMessage, SessionOffer,

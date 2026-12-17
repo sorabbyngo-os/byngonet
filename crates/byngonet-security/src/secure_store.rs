@@ -273,6 +273,12 @@ impl IdentityArtifactState {
     }
 }
 
+/// The identity selected by the durable active-identity state.
+pub enum ActiveIdentity {
+    V1(PersistentIdentity),
+    V2(PersistentIdentityV2),
+}
+
 pub struct SecureIdentityStore {
     directory: File,
     _lock: File,
@@ -621,6 +627,102 @@ impl SecureIdentityStore {
         Ok((identity, record))
     }
 
+    /// Resume a pending V1-to-V2 migration from its durable journal.
+    ///
+    /// The journal is the sole source of the V2 record during recovery.
+    /// Existing V2 data is validated and never overwritten.
+    /// V2 becomes active only after its record has been durably published
+    /// and validated.
+    fn recover_pending_migration(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<PersistentIdentityV2, SecureStoreError> {
+        let journal = self.load_validated_migration_journal(mapping)?;
+        let journal_record = journal.v2_record();
+
+        if self.artifact_exists(IDENTITY_V2_FILE)? {
+            let (_, existing_record) = self.load_v2_identity_without_activation()?;
+
+            if existing_record.as_slice() != journal_record {
+                return Err(SecureStoreError::MigrationIdentityMismatch);
+            }
+        } else {
+            self.publish_encrypted_artifact(
+                IDENTITY_V2_FILE,
+                StoragePurpose::IdentityV2,
+                journal_record,
+            )?;
+        }
+
+        let (v2_identity, v2_record) = self.load_v2_identity_without_activation()?;
+
+        if *v2_identity.statement() != *journal.v2_statement()
+            || v2_record.as_slice() != journal_record
+        {
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        journal
+            .proof()
+            .verify(journal.v1_statement(), journal.v2_statement())
+            .map_err(|_| SecureStoreError::InvalidMigrationJournal)?;
+
+        let marker = ActiveIdentityMarker::encode(
+            journal.v1_statement(),
+            journal.v2_statement(),
+            journal.proof(),
+            digest_v2_record(v2_record.as_slice()),
+        )
+        .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
+
+        self.publish_encrypted_artifact(
+            ACTIVE_IDENTITY_FILE,
+            StoragePurpose::ActiveIdentityMarker,
+            &marker,
+        )?;
+
+        let active_identity = self.validate_active_v2_identity(mapping)?;
+
+        self.cleanup_active_v2_migration_journal(mapping)?;
+
+        Ok(active_identity)
+    }
+
+    /// Verify that a retained migration journal describes the exact V2
+    /// identity authorized by the active marker.
+    ///
+    /// The active marker and V2 record are validated independently before
+    /// comparing them with the journal. This prevents cleanup from removing
+    /// a journal belonging to a different migration.
+    fn validate_migration_journal_against_active_v2(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<(), SecureStoreError> {
+        self.validate_active_v2_identity(mapping)?;
+
+        let journal = self.load_validated_migration_journal(mapping)?;
+
+        let marker_bytes = self.read_encrypted_artifact(
+            ACTIVE_IDENTITY_FILE,
+            StoragePurpose::ActiveIdentityMarker,
+        )?;
+        let marker = ActiveIdentityMarker::decode(&marker_bytes, mapping)
+            .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
+
+        let (_, active_v2_record) = self.load_v2_identity_without_activation()?;
+
+        if journal.v1_statement().to_bytes() != marker.v1_statement().to_bytes()
+            || journal.v2_statement().to_bytes() != marker.v2_statement().to_bytes()
+            || journal.proof() != marker.proof()
+            || journal.v2_record() != active_v2_record.as_slice()
+            || digest_v2_record(journal.v2_record()) != *marker.v2_record_digest()
+        {
+            return Err(SecureStoreError::MigrationIdentityMismatch);
+        }
+
+        Ok(())
+    }
+
     /// Validate the V2 active marker against both the historical V1 identity
     /// and the protected V2 record.
     ///
@@ -695,6 +797,16 @@ impl SecureIdentityStore {
         })?;
 
         Ok(())
+    }
+
+    /// Validate the active V2 identity and its retained migration journal
+    /// before durably removing the journal.
+    fn cleanup_active_v2_migration_journal(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<(), SecureStoreError> {
+        self.validate_migration_journal_against_active_v2(mapping)?;
+        self.remove_migration_journal()
     }
 
     /// Remove the V1-to-V2 migration journal after validating the artifact.
@@ -774,8 +886,53 @@ impl SecureIdentityStore {
         self.remove_journal()
     }
 
-    /// Load the existing identity, completing a validated pending transition
-    /// before returning it. Missing and corrupt records are never regenerated.
+    /// Loads the identity selected by the durable active-identity state.
+    ///
+    /// Pending V1 transitions and V1-to-V2 migrations are recovered before
+    /// returning. Once V2 is active, this method never falls back to V1.
+    pub fn load_active(
+        &self,
+        mapping: &CountryMapping,
+    ) -> Result<ActiveIdentity, SecureStoreError> {
+        match self.identity_artifact_configuration()? {
+            IdentityArtifactConfiguration::Empty => Err(SecureStoreError::Io(
+                std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "identity record not found",
+                ),
+            )),
+
+            IdentityArtifactConfiguration::V1Active => self
+                .load_identity_without_recovery(mapping)
+                .map(ActiveIdentity::V1),
+
+            IdentityArtifactConfiguration::V1TransitionPending => {
+                self.recover_pending_transition(mapping)?;
+
+                self.load_identity_without_recovery(mapping)
+                    .map(ActiveIdentity::V1)
+            }
+
+            IdentityArtifactConfiguration::MigrationPending => self
+                .recover_pending_migration(mapping)
+                .map(ActiveIdentity::V2),
+
+            IdentityArtifactConfiguration::V2Active => self
+                .validate_active_v2_identity(mapping)
+                .map(ActiveIdentity::V2),
+
+            IdentityArtifactConfiguration::V2ActiveCleanupPending => {
+                self.cleanup_active_v2_migration_journal(mapping)?;
+
+                self.validate_active_v2_identity(mapping)
+                    .map(ActiveIdentity::V2)
+            }
+        }
+    }
+
+    /// Loads the existing V1 identity, completing a validated pending
+    /// transition before returning it. Missing and corrupt records are never
+    /// regenerated. This method refuses to bypass an active V2 identity.
     pub fn load(&self, mapping: &CountryMapping) -> Result<PersistentIdentity, SecureStoreError> {
         match self.identity_artifact_configuration()? {
             IdentityArtifactConfiguration::Empty | IdentityArtifactConfiguration::V1Active => {}
@@ -1398,12 +1555,8 @@ mod tests {
 
         if !leave_journal {
             store
-                .load_validated_migration_journal(mapping)
-                .expect("validate completed migration journal before removal");
-
-            store
-                .remove_migration_journal()
-                .expect("remove completed migration journal");
+                .cleanup_active_v2_migration_journal(mapping)
+                .expect("validate and remove completed migration journal");
         }
 
         store
@@ -1420,6 +1573,257 @@ mod tests {
             store.identity_artifact_configuration().unwrap(),
             expected_configuration
         );
+    }
+
+    #[test]
+    fn pending_migration_recovers_from_journal_only() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+        let (mapping, v1_identity) = fixture();
+
+        store.create_new(&v1_identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        let journal = store
+            .load_validated_migration_journal(&mapping)
+            .expect("load migration journal");
+
+        let recovered = store
+            .recover_pending_migration(&mapping)
+            .expect("journal-only migration must recover");
+
+        assert_eq!(
+            recovered.statement(),
+            journal.v2_statement(),
+            "recovered identity must match the journal's V2 statement"
+        );
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("V1 historical identity must remain readable");
+
+        assert_eq!(
+            stored_v1.statement(),
+            v1_identity.statement(),
+            "recovery must preserve the original V1 identity"
+        );
+
+        assert!(
+            !store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "successful recovery must remove the migration journal"
+        );
+
+        assert!(
+            store.artifact_exists(ACTIVE_IDENTITY_FILE).unwrap(),
+            "successful recovery must publish the active marker"
+        );
+
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("recovered active V2 identity must validate");
+
+        assert_eq!(
+            store.identity_artifact_configuration().unwrap(),
+            IdentityArtifactConfiguration::V2Active
+        );
+    }
+
+    #[test]
+    fn pending_migration_reuses_existing_v2_record() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+        let (mapping, v1_identity) = fixture();
+
+        store.create_new(&v1_identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        let journal = store
+            .load_validated_migration_journal(&mapping)
+            .expect("load migration journal");
+
+        let expected_record = journal.v2_record().to_vec();
+
+        store
+            .publish_encrypted_artifact(
+                IDENTITY_V2_FILE,
+                StoragePurpose::IdentityV2,
+                &expected_record,
+            )
+            .expect("publish journal-authorized V2 record");
+
+        let recovered = store
+            .recover_pending_migration(&mapping)
+            .expect("migration with existing V2 record must recover");
+
+        let (_, recovered_record) = store
+            .load_v2_identity_without_activation()
+            .expect("reload recovered V2 record");
+
+        assert_eq!(
+            recovered_record.as_slice(),
+            expected_record.as_slice(),
+            "recovery must preserve the exact journal-authorized V2 record"
+        );
+
+        assert_eq!(
+            recovered.statement(),
+            journal.v2_statement(),
+            "recovered identity must match the journal statement"
+        );
+
+        assert!(
+            !store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "successful recovery must remove the journal"
+        );
+
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("recovered active V2 identity must validate");
+    }
+
+    #[test]
+    fn pending_migration_rejects_mismatched_existing_v2_record() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+        let (mapping, v1_identity) = fixture();
+
+        store.create_new(&v1_identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        let journal = store
+            .load_validated_migration_journal(&mapping)
+            .expect("load migration journal");
+
+        let authorized_record = journal.v2_record().to_vec();
+
+        let migration_source = store
+            .load_identity_without_recovery(&mapping)
+            .expect("load original V1 identity for alternate migration");
+
+        let different_migration = migration_source
+            .migrate_to_v2(1_800_000_700_001)
+            .expect("prepare a different valid V2 identity");
+
+        let different_record = different_migration.identity().to_record_bytes();
+
+        assert_ne!(
+            authorized_record.as_slice(),
+            different_record.as_slice(),
+            "test records must differ"
+        );
+
+        store
+            .publish_encrypted_artifact(
+                IDENTITY_V2_FILE,
+                StoragePurpose::IdentityV2,
+                &different_record,
+            )
+            .expect("publish mismatched V2 record");
+
+        assert!(matches!(
+            store.recover_pending_migration(&mapping),
+            Err(SecureStoreError::MigrationIdentityMismatch)
+        ));
+
+        let (_, stored_record) = store
+            .load_v2_identity_without_activation()
+            .expect("mismatched V2 record must remain untouched");
+
+        assert_eq!(
+            stored_record.as_slice(),
+            different_record.as_slice(),
+            "recovery must not overwrite a mismatched V2 record"
+        );
+
+        assert!(
+            store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "failed recovery must preserve the migration journal"
+        );
+
+        assert!(
+            !store.artifact_exists(ACTIVE_IDENTITY_FILE).unwrap(),
+            "failed recovery must not publish an active marker"
+        );
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("V1 identity must remain readable");
+
+        assert_eq!(
+            stored_v1.statement(),
+            v1_identity.statement(),
+            "failed recovery must preserve V1"
+        );
+    }
+
+    #[test]
+    fn migration_journal_matches_active_v2_identity() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+        let (mapping, v1_identity) = fixture();
+
+        store.create_new(&v1_identity).unwrap();
+        install_test_active_v2_identity(&store, &mapping, true);
+
+        store
+            .validate_migration_journal_against_active_v2(&mapping)
+            .expect("matching migration journal must validate");
+    }
+
+    #[test]
+    fn migration_journal_mismatch_with_active_v2_identity_is_rejected() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
+        let (mapping, v1_identity) = fixture();
+
+        store.create_new(&v1_identity).unwrap();
+        install_test_active_v2_identity(&store, &mapping, true);
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("load stored V1 identity");
+
+        let stored_v1_statement = stored_v1.statement().clone();
+
+        let different_migration = stored_v1
+            .migrate_to_v2(1_800_000_800_000)
+            .expect("prepare a different valid V2 migration");
+
+        let different_record = different_migration.identity().to_record_bytes();
+        let different_journal = MigrationJournal::encode(
+            &stored_v1_statement,
+            different_migration.identity().statement(),
+            different_migration.proof(),
+            &different_record,
+        )
+        .expect("encode different valid migration journal");
+
+        store
+            .remove_migration_journal()
+            .expect("remove original test journal");
+
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                &different_journal,
+            )
+            .expect("publish different valid migration journal");
+
+        assert!(matches!(
+            store.validate_migration_journal_against_active_v2(&mapping),
+            Err(SecureStoreError::MigrationIdentityMismatch)
+        ));
     }
 
     #[test]
@@ -1866,6 +2270,134 @@ mod tests {
         let metadata = fs::metadata(directory.path().join(IDENTITY_FILE)).unwrap();
         assert_eq!(metadata.permissions().mode() & 0o777, FILE_MODE);
         assert_eq!(metadata.nlink(), 1);
+    }
+
+    #[test]
+    fn load_active_empty_store_does_not_create_storage_key() {
+        let directory = TestDirectory::new();
+        let (mapping, _) = fixture();
+        let provider = Arc::new(TestKeyProvider::default());
+        let store = SecureIdentityStore::open(directory.path(), provider.clone()).unwrap();
+
+        let result = store.load_active(&mapping);
+
+        assert!(matches!(
+            result,
+            Err(SecureStoreError::Io(ref error))
+                if error.kind() == std::io::ErrorKind::NotFound
+        ));
+        assert!(provider.key.lock().unwrap().is_none());
+        assert!(!directory.path().join(IDENTITY_FILE).exists());
+    }
+
+    #[test]
+    fn load_active_returns_v1_identity() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        match store.load_active(&mapping).unwrap() {
+            ActiveIdentity::V1(active) => {
+                assert_eq!(active.statement(), identity.statement());
+            }
+            ActiveIdentity::V2(_) => panic!("V1-only store must return V1"),
+        }
+    }
+
+    #[test]
+    fn load_active_recovers_pending_migration() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        let active = store.load_active(&mapping).unwrap();
+
+        match active {
+            ActiveIdentity::V2(v2) => {
+                assert!(v2.statement().verify().is_ok());
+            }
+            ActiveIdentity::V1(_) => {
+                panic!("pending V2 migration must recover to V2");
+            }
+        }
+
+        assert!(
+            !store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "successful recovery must clean up the migration journal"
+        );
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("recovered V2 identity must validate");
+    }
+
+    #[test]
+    fn load_active_returns_validated_v2_identity() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_active_v2_identity(&store, &mapping, false);
+
+        match store.load_active(&mapping).unwrap() {
+            ActiveIdentity::V2(v2) => {
+                store
+                    .validate_active_v2_identity(&mapping)
+                    .expect("active V2 identity must validate");
+                assert!(v2.statement().verify().is_ok(), "active V2 statement must verify");
+            }
+            ActiveIdentity::V1(_) => {
+                panic!("active V2 marker must never return V1");
+            }
+        }
+    }
+
+    #[test]
+    fn load_active_cleans_up_completed_v2_migration_journal() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_active_v2_identity(&store, &mapping, true);
+
+        assert!(store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap());
+
+        match store.load_active(&mapping).unwrap() {
+            ActiveIdentity::V2(_) => {}
+            ActiveIdentity::V1(_) => {
+                panic!("active V2 marker must never return V1");
+            }
+        }
+
+        assert!(
+            !store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "load_active must clean up the validated migration journal"
+        );
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("active V2 identity must remain valid after cleanup");
     }
 
     #[test]

@@ -114,30 +114,32 @@ pub fn encrypt(
         return Err(EncryptedStorageError::InvalidLength);
     }
 
-    let mut nonce = [0u8; NONCE_LENGTH];
-    getrandom::fill(&mut nonce).map_err(|_| EncryptedStorageError::RandomnessFailed)?;
+    let mut nonce = Zeroizing::new([0u8; NONCE_LENGTH]);
+    getrandom::fill(&mut *nonce).map_err(|_| EncryptedStorageError::RandomnessFailed)?;
 
     let mut header = [0u8; HEADER_LENGTH];
     header[MAGIC_OFFSET..MAGIC_OFFSET + ENVELOPE_MAGIC.len()].copy_from_slice(ENVELOPE_MAGIC);
     header[VERSION_OFFSET..VERSION_OFFSET + 2].copy_from_slice(&ENVELOPE_VERSION.to_be_bytes());
     header[ALGORITHM_OFFSET] = ALGORITHM_XCHACHA20_POLY1305;
     header[PURPOSE_OFFSET] = purpose as u8;
-    header[NONCE_OFFSET..NONCE_OFFSET + NONCE_LENGTH].copy_from_slice(&nonce);
+    header[NONCE_OFFSET..NONCE_OFFSET + NONCE_LENGTH].copy_from_slice(&*nonce);
     header[LENGTH_OFFSET..LENGTH_OFFSET + 4]
         .copy_from_slice(&(ciphertext_length as u32).to_be_bytes());
 
     let cipher = XChaCha20Poly1305::new_from_slice(key)
         .map_err(|_| EncryptedStorageError::EncryptionFailed)?;
 
-    let ciphertext = cipher
-        .encrypt(
-            XNonce::from_slice(&nonce),
-            Payload {
-                msg: plaintext,
-                aad: &header,
-            },
-        )
-        .map_err(|_| EncryptedStorageError::EncryptionFailed)?;
+    let ciphertext = Zeroizing::new(
+        cipher
+            .encrypt(
+                XNonce::from_slice(&*nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: &header,
+                },
+            )
+            .map_err(|_| EncryptedStorageError::EncryptionFailed)?,
+    );
 
     if ciphertext.len() != ciphertext_length {
         return Err(EncryptedStorageError::EncryptionFailed);
@@ -146,8 +148,6 @@ pub fn encrypt(
     let mut envelope = Zeroizing::new(Vec::with_capacity(HEADER_LENGTH + ciphertext.len()));
     envelope.extend_from_slice(&header);
     envelope.extend_from_slice(&ciphertext);
-
-    nonce.fill(0);
 
     Ok(envelope)
 }
