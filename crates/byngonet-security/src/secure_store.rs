@@ -2375,6 +2375,46 @@ mod tests {
     }
 
     #[test]
+    fn migrate_to_v2_activates_v2_and_preserves_v1_history() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let original_v1_statement = identity.statement().clone();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        store
+            .migrate_to_v2(&mapping, 1_800_000_700_000)
+            .expect("V1 to V2 migration must complete");
+
+        match store.load_active(&mapping).unwrap() {
+            ActiveIdentity::V2(active) => {
+                assert!(active.statement().verify().is_ok());
+            }
+            ActiveIdentity::V1(_) => {
+                panic!("successful migration must activate V2");
+            }
+        }
+
+        let historical_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("historical V1 record must remain available");
+
+        assert_eq!(historical_v1.statement(), &original_v1_statement);
+        assert!(store.artifact_exists(ACTIVE_IDENTITY_FILE).unwrap());
+        assert!(store.artifact_exists(IDENTITY_V2_FILE).unwrap());
+        assert!(!store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap());
+
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("activated V2 identity must validate");
+    }
+
+    #[test]
     fn load_active_recovers_pending_migration() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
