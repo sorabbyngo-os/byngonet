@@ -536,16 +536,32 @@ impl SecureIdentityStore {
         purpose: StoragePurpose,
         plaintext: &[u8],
     ) -> Result<(), SecureStoreError> {
+        self.publish_encrypted_artifact_with_directory_sync(
+            file_name,
+            purpose,
+            plaintext,
+            |directory| fsync(directory),
+        )
+    }
+
+    fn publish_encrypted_artifact_with_directory_sync(
+        &self,
+        file_name: &str,
+        purpose: StoragePurpose,
+        plaintext: &[u8],
+        sync_directory: impl FnOnce(&File) -> Result<(), rustix::io::Errno>,
+    ) -> Result<(), SecureStoreError> {
         let key = self.load_storage_key()?;
         let envelope = encrypt_storage(&key, purpose, plaintext)
             .map_err(SecureStoreError::EncryptedStorage)?;
         let temporary_name = Self::random_temporary_name("identity-artifact")?;
 
-        self.write_temporary_to(
+        self.write_temporary_to_with_directory_sync(
             &temporary_name,
             file_name,
             RenameFlags::NOREPLACE,
             &envelope,
+            sync_directory,
         )
     }
 
@@ -1637,6 +1653,95 @@ mod tests {
             store.identity_artifact_configuration().unwrap(),
             expected_configuration
         );
+    }
+
+    #[test]
+    fn load_active_recovers_after_migration_journal_directory_sync_failure() {
+        let directory = TestDirectory::new();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .expect("open store");
+        let (mapping, v1_identity) = fixture();
+
+        store.create_new(&v1_identity).expect("create V1 identity");
+
+        let v1_statement = v1_identity.statement().clone();
+        let migration = v1_identity
+            .migrate_to_v2(1_800_000_700_000)
+            .expect("prepare V2 migration");
+        let expected_v2_statement = migration.identity().statement().clone();
+        let v2_record = migration.identity().to_record_bytes();
+
+        let journal_bytes = MigrationJournal::encode(
+            &v1_statement,
+            migration.identity().statement(),
+            migration.proof(),
+            &v2_record,
+        )
+        .expect("encode migration journal");
+
+        let publication = store.publish_encrypted_artifact_with_directory_sync(
+            MIGRATION_JOURNAL_FILE,
+            StoragePurpose::IdentityMigrationJournal,
+            &journal_bytes,
+            |_| Err(rustix::io::Errno::IO),
+        );
+
+        assert!(
+            matches!(
+                publication,
+                Err(SecureStoreError::PublishedDurabilityUnconfirmed(_))
+            ),
+            "publication should report uncertain directory durability"
+        );
+
+        assert!(
+            store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "renamed migration journal must remain available for recovery"
+        );
+
+        assert_eq!(
+            store.identity_artifact_configuration().unwrap(),
+            IdentityArtifactConfiguration::MigrationPending
+        );
+
+        let recovered = store
+            .load_active(&mapping)
+            .expect("load_active must recover the published migration journal");
+
+        let ActiveIdentity::V2(recovered) = recovered else {
+            panic!("recovery must activate the journal-authorized V2 identity");
+        };
+
+        assert_eq!(
+            recovered.statement(),
+            &expected_v2_statement,
+            "recovery must use the exact V2 identity authorized by the journal"
+        );
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("original V1 identity must remain preserved");
+
+        assert_eq!(
+            stored_v1.statement(),
+            &v1_statement,
+            "migration recovery must preserve V1 historical identity"
+        );
+
+        assert!(
+            !store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap(),
+            "successful recovery must clean up the migration journal"
+        );
+
+        assert_eq!(
+            store.identity_artifact_configuration().unwrap(),
+            IdentityArtifactConfiguration::V2Active
+        );
+
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("recovered V2 identity must validate");
     }
 
     #[test]

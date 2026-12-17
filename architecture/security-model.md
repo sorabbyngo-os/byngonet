@@ -881,6 +881,34 @@ threat categories:
 | Backup rollback | Versioned membership and monotonic revocation state |
 | Unauthorized data disclosure | Local ownership, access controls and protected transfer |
 
+### 17.1 Local Identity Storage Trust Boundary
+
+The Byngonet identity store protects persistent identity artifacts
+against access and modification by other unprivileged user accounts.
+
+The storage boundary relies on:
+
+- A private identity storage directory with restrictive permissions.
+- Ownership and file-type validation.
+- An exclusive lock for cooperating store instances.
+- Authenticated encryption and integrity validation.
+- Durable publication and recovery procedures.
+
+Cooperating processes running under the same user account must
+serialize identity-store operations through the exclusive lock.
+
+Malicious code already executing with the same user account's
+authority is outside the identity store's security boundary.
+The storage layer does not claim to isolate identity artifacts
+from a hostile process with equivalent filesystem privileges.
+
+Stronger protection against same-user compromise requires a
+separate privileged identity-storage service, dedicated OS
+account, or equivalent operating-system-enforced isolation.
+
+This boundary does not weaken cryptographic identity validation,
+migration continuity verification, or fail-closed recovery.
+
 This list is a minimum architectural threat baseline, not a
 completed threat model. Detailed attacker capabilities, trust
 assumptions, attack trees and mitigations require separate review.
