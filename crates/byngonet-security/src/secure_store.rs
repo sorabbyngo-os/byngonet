@@ -2415,6 +2415,58 @@ mod tests {
     }
 
     #[test]
+    fn migrate_to_v2_is_idempotent_after_activation() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+
+        store
+            .migrate_to_v2(&mapping, 1_800_000_700_000)
+            .expect("initial migration must complete");
+
+        let original_v2_record = store
+            .read_encrypted_artifact(IDENTITY_V2_FILE, StoragePurpose::IdentityV2)
+            .unwrap();
+        let original_active_marker = store
+            .read_encrypted_artifact(
+                ACTIVE_IDENTITY_FILE,
+                StoragePurpose::ActiveIdentityMarker,
+            )
+            .unwrap();
+
+        store
+            .migrate_to_v2(&mapping, 1_800_000_900_000)
+            .expect("repeated migration must validate existing V2 identity");
+
+        let repeated_v2_record = store
+            .read_encrypted_artifact(IDENTITY_V2_FILE, StoragePurpose::IdentityV2)
+            .unwrap();
+        let repeated_active_marker = store
+            .read_encrypted_artifact(
+                ACTIVE_IDENTITY_FILE,
+                StoragePurpose::ActiveIdentityMarker,
+            )
+            .unwrap();
+
+        assert_eq!(repeated_v2_record.as_slice(), original_v2_record.as_slice());
+        assert_eq!(
+            repeated_active_marker.as_slice(),
+            original_active_marker.as_slice()
+        );
+        assert!(!store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap());
+
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("the original active V2 identity must remain valid");
+    }
+
+    #[test]
     fn load_active_recovers_pending_migration() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
