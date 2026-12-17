@@ -15,6 +15,7 @@ use zeroize::{Zeroize, Zeroizing};
 use crate::encrypted_storage::{
     EncryptedStorageError, StoragePurpose, decrypt as decrypt_storage, encrypt as encrypt_storage,
 };
+use crate::identity_migration::IdentityMigrationError;
 use crate::identity_migration_storage::{ActiveIdentityMarker, MigrationJournal, digest_v2_record};
 use crate::identity_statement::{IDENTITY_STATEMENT_LENGTH, IdentityStatement};
 use crate::identity_transition::{IDENTITY_TRANSITION_LENGTH, IdentityTransition};
@@ -62,6 +63,7 @@ pub enum SecureStoreError {
     V2IdentityActive,
     IdentityMismatch,
     InvalidTransition,
+    IdentityMigration(IdentityMigrationError),
     StorageKeyProvider(StorageKeyProviderError),
     EncryptedStorage(EncryptedStorageError),
 }
@@ -104,6 +106,7 @@ impl std::fmt::Display for SecureStoreError {
                 write!(f, "stored identity does not match the requested transition")
             }
             Self::InvalidTransition => write!(f, "identity transition validation failed"),
+            Self::IdentityMigration(error) => write!(f, "identity migration failed: {error}"),
             Self::StorageKeyProvider(error) => write!(f, "storage-key provider error: {error}"),
             Self::EncryptedStorage(error) => write!(f, "encrypted storage error: {error}"),
         }
@@ -928,6 +931,67 @@ impl SecureIdentityStore {
                     .map(ActiveIdentity::V2)
             }
         }
+    }
+
+    /// Migrate the active V1 identity to V2 using a durable recovery journal.
+    ///
+    /// Repeated calls resume interrupted migrations or validate an active V2
+    /// identity. Recovery never regenerates an existing V2 identity.
+    pub fn migrate_to_v2(
+        &self,
+        mapping: &CountryMapping,
+        issued_at_unix_ms: u64,
+    ) -> Result<(), SecureStoreError> {
+        match self.identity_artifact_configuration()? {
+            IdentityArtifactConfiguration::Empty => {
+                return Err(SecureStoreError::Io(std::io::Error::new(
+                    std::io::ErrorKind::NotFound,
+                    "identity record not found",
+                )));
+            }
+            IdentityArtifactConfiguration::V1TransitionPending => {
+                self.recover_pending_transition(mapping)?;
+            }
+            IdentityArtifactConfiguration::MigrationPending => {
+                self.recover_pending_migration(mapping)?;
+                return Ok(());
+            }
+            IdentityArtifactConfiguration::V2Active => {
+                self.validate_active_v2_identity(mapping)?;
+                return Ok(());
+            }
+            IdentityArtifactConfiguration::V2ActiveCleanupPending => {
+                self.cleanup_active_v2_migration_journal(mapping)?;
+                self.validate_active_v2_identity(mapping)?;
+                return Ok(());
+            }
+            IdentityArtifactConfiguration::V1Active => {}
+        }
+
+        let v1_identity = self.load_identity_without_recovery(mapping)?;
+        let v1_statement = v1_identity.statement().clone();
+        let migration = v1_identity
+            .migrate_to_v2(issued_at_unix_ms)
+            .map_err(SecureStoreError::IdentityMigration)?;
+        let (v2_identity, proof) = migration.into_parts();
+        let v2_record = v2_identity.to_record_bytes();
+
+        let journal = MigrationJournal::encode(
+            &v1_statement,
+            v2_identity.statement(),
+            &proof,
+            &v2_record,
+        )
+        .map_err(|_| SecureStoreError::InvalidMigrationJournal)?;
+
+        self.publish_encrypted_artifact(
+            MIGRATION_JOURNAL_FILE,
+            StoragePurpose::IdentityMigrationJournal,
+            &journal,
+        )?;
+
+        self.recover_pending_migration(mapping)?;
+        Ok(())
     }
 
     /// Loads the existing V1 identity, completing a validated pending
@@ -2398,6 +2462,128 @@ mod tests {
         store
             .validate_active_v2_identity(&mapping)
             .expect("active V2 identity must remain valid after cleanup");
+    }
+
+    #[test]
+    fn load_active_rejects_corrupt_migration_journal_without_fallback() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_migration_journal(&store, &mapping);
+
+        store.remove_migration_journal().unwrap();
+        store
+            .publish_encrypted_artifact(
+                MIGRATION_JOURNAL_FILE,
+                StoragePurpose::IdentityMigrationJournal,
+                b"corrupt migration journal",
+            )
+            .unwrap();
+
+        assert!(matches!(
+            store.load_active(&mapping),
+            Err(SecureStoreError::InvalidMigrationJournal)
+        ));
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("original V1 identity must remain readable");
+
+        assert_eq!(stored_v1.statement(), identity.statement());
+        assert!(!store.artifact_exists(ACTIVE_IDENTITY_FILE).unwrap());
+        assert!(store.artifact_exists(MIGRATION_JOURNAL_FILE).unwrap());
+    }
+
+    #[test]
+    fn load_active_rejects_corrupt_v2_record_without_v1_fallback() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_active_v2_identity(&store, &mapping, false);
+
+        let path = directory.path().join(IDENTITY_V2_FILE);
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+
+        file.seek(SeekFrom::Start(20)).unwrap();
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(&mut file, &mut byte).unwrap();
+        byte[0] ^= 1;
+        file.seek(SeekFrom::Start(20)).unwrap();
+        std::io::Write::write_all(&mut file, &byte).unwrap();
+        file.sync_all().unwrap();
+
+        assert!(matches!(
+            store.load_active(&mapping),
+            Err(SecureStoreError::EncryptedStorage(
+                EncryptedStorageError::AuthenticationFailed
+            ))
+        ));
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("historical V1 identity must remain readable");
+
+        assert_eq!(stored_v1.statement(), identity.statement());
+        assert!(store.artifact_exists(ACTIVE_IDENTITY_FILE).unwrap());
+    }
+
+    #[test]
+    fn load_active_rejects_corrupt_active_marker_without_v1_fallback() {
+        let directory = TestDirectory::new();
+        let (mapping, identity) = fixture();
+        let store = SecureIdentityStore::open(
+            directory.path(),
+            Arc::new(TestKeyProvider::default()),
+        )
+        .unwrap();
+
+        store.create_new(&identity).unwrap();
+        install_test_active_v2_identity(&store, &mapping, false);
+
+        let path = directory.path().join(ACTIVE_IDENTITY_FILE);
+        let mut file = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(path)
+            .unwrap();
+
+        file.seek(SeekFrom::Start(20)).unwrap();
+        let mut byte = [0u8; 1];
+        std::io::Read::read_exact(&mut file, &mut byte).unwrap();
+        byte[0] ^= 1;
+        file.seek(SeekFrom::Start(20)).unwrap();
+        std::io::Write::write_all(&mut file, &byte).unwrap();
+        file.sync_all().unwrap();
+
+        assert!(matches!(
+            store.load_active(&mapping),
+            Err(SecureStoreError::EncryptedStorage(
+                EncryptedStorageError::AuthenticationFailed
+            ))
+        ));
+
+        let stored_v1 = store
+            .load_identity_without_recovery(&mapping)
+            .expect("historical V1 identity must remain readable");
+
+        assert_eq!(stored_v1.statement(), identity.statement());
+        assert!(store.artifact_exists(IDENTITY_V2_FILE).unwrap());
     }
 
     #[test]
