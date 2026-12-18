@@ -19,6 +19,8 @@ pub mod identity_migration;
 mod identity_migration_storage;
 pub mod persistent_identity;
 pub mod persistent_identity_v2;
+pub mod peer_trust_record_v2;
+pub mod peer_trust_store_v2;
 pub mod protocol_auth;
 pub mod protocol_auth_v2;
 pub mod session;
@@ -51,6 +53,13 @@ pub use identity_transition::{
 pub use mapping::{Continent, CountryCode, CountryMapping, MappingError};
 pub use node_id::{NodeId, NodeIdError};
 pub use node_id_v2::{NodeIdV2, NodeIdV2Error};
+pub use peer_trust_store_v2::{PeerTrustStoreError, PeerTrustStoreV2};
+pub use peer_trust_record_v2::{
+    PEER_TRUST_RECORD_V2_LENGTH,
+    PeerTrustRecordV2,
+    PeerTrustRecordV2Error,
+    PeerTrustStateV2,
+};
 pub use persistent_identity_v2::{PERSISTENT_IDENTITY_V2_RECORD_LENGTH, PersistentIdentityV2, PersistentIdentityV2Error};
 
 pub use identity_migration::{IdentityMigrationError, IdentityMigrationV1ToV2};

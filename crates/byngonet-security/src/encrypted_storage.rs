@@ -39,6 +39,7 @@ pub enum StoragePurpose {
     IdentityV2 = 5,
     IdentityMigrationJournal = 6,
     ActiveIdentityMarker = 7,
+    PeerTrustRecord = 8,
 }
 
 impl StoragePurpose {
@@ -51,6 +52,7 @@ impl StoragePurpose {
             5 => Ok(Self::IdentityV2),
             6 => Ok(Self::IdentityMigrationJournal),
             7 => Ok(Self::ActiveIdentityMarker),
+            8 => Ok(Self::PeerTrustRecord),
             _ => Err(EncryptedStorageError::InvalidEnvelope),
         }
     }
@@ -457,12 +459,25 @@ mod tests {
     }
 
     #[test]
+    fn encrypts_and_decrypts_peer_trust_record() {
+        let key = test_key();
+        let plaintext = b"peer trust record plaintext";
+
+        let envelope = encrypt(&key, StoragePurpose::PeerTrustRecord, plaintext).unwrap();
+        let restored = decrypt(&key, StoragePurpose::PeerTrustRecord, &envelope).unwrap();
+
+        assert_eq!(&restored[..], plaintext);
+        assert_eq!(StoragePurpose::PeerTrustRecord as u8, 8);
+    }
+
+    #[test]
     fn rejects_substitution_between_new_identity_purposes() {
         let key = test_key();
         let purposes = [
             StoragePurpose::IdentityV2,
             StoragePurpose::IdentityMigrationJournal,
             StoragePurpose::ActiveIdentityMarker,
+            StoragePurpose::PeerTrustRecord,
         ];
 
         for (index, purpose) in purposes.iter().enumerate() {
