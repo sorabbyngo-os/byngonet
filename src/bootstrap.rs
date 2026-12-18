@@ -13,8 +13,8 @@ use std::sync::Arc;
 use byngonet_security::authority_record::AuthorityRecord;
 use byngonet_security::linux_secret_service::LinuxSecretServiceKeyProvider;
 use byngonet_security::{
-    ActiveIdentity, AuthorityStore, AuthorityStoreError, CountryMapping, SecureIdentityStore,
-    SecureStoreError, StorageKeyProvider, StorageKeyProviderError,
+    ActiveIdentity, AuthorityStore, AuthorityStoreError, CountryMapping, PersistentIdentityV2,
+    SecureIdentityStore, SecureStoreError, StorageKeyProvider, StorageKeyProviderError,
 };
 
 /// Caller-supplied locations and stable Secret Service scopes.
@@ -50,6 +50,11 @@ impl ReadyStores {
     /// Returns the authenticated persistent identity.
     pub fn identity(&self) -> &ActiveIdentity {
         &self.identity
+    }
+
+    /// Returns the active V2 identity, or None while a V1 identity is active.
+    pub fn identity_v2(&self) -> Option<&PersistentIdentityV2> {
+        self.identity.as_v2()
     }
 
     /// Returns the authenticated authority record.
@@ -491,6 +496,15 @@ mod tests {
         assert!(
             matches!(ready.identity(), ActiveIdentity::V2(_)),
             "bootstrap must expose the authenticated active V2 identity"
+        );
+
+        let v2 = ready
+            .identity_v2()
+            .expect("bootstrap must expose a borrowed active V2 identity");
+
+        assert!(
+            v2.statement().verify().is_ok(),
+            "bootstrap V2 accessor must return the validated identity"
         );
     }
 

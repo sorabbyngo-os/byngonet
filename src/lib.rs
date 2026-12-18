@@ -5,9 +5,9 @@
 pub mod dsoftbus;
 
 pub use dsoftbus::{
-    AuthenticatedPeer, HandshakeError, HandshakeFinish, HandshakeHello, HandshakeResponse,
-    IdentityStatement, InitiatorHandshake, NodeId, PersistentIdentity, ResponderHandshake,
-    SecureSession, SessionError, SessionHandshake, SessionMessage, SessionOffer,
+    IdentityStatementV2, NodeIdV2, OutboundMessageV2, OutboundSubmissionTokenV2,
+    PersistentIdentityV2, SecurityMessageV2, SecuritySessionErrorV2, SecuritySessionStateV2,
+    SecuritySessionV2,
 };
 
 /// Shared local IPC framing and transport primitives.

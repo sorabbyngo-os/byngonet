@@ -564,6 +564,10 @@ pub(crate) struct KeyConfirmationStateV2 {
 }
 
 impl KeyConfirmationStateV2 {
+    pub(crate) const fn role(&self) -> SessionRoleV2 {
+        self.role
+    }
+
     pub(crate) fn new(material: SessionKeyMaterialV2) -> Self {
         let SessionKeyMaterialV2 {
             role,

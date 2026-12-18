@@ -282,6 +282,16 @@ pub enum ActiveIdentity {
     V2(PersistentIdentityV2),
 }
 
+impl ActiveIdentity {
+    /// Returns the active V2 identity without cloning or exporting key material.
+    pub const fn as_v2(&self) -> Option<&PersistentIdentityV2> {
+        match self {
+            Self::V1(_) => None,
+            Self::V2(identity) => Some(identity),
+        }
+    }
+}
+
 pub struct SecureIdentityStore {
     directory: File,
     _lock: File,
@@ -2471,7 +2481,10 @@ mod tests {
 
         store.create_new(&identity).unwrap();
 
-        match store.load_active(&mapping).unwrap() {
+        let active = store.load_active(&mapping).unwrap();
+        assert!(active.as_v2().is_none(), "V1 must not expose a V2 identity");
+
+        match active {
             ActiveIdentity::V1(active) => {
                 assert_eq!(active.statement(), identity.statement());
             }
@@ -2617,13 +2630,16 @@ mod tests {
         store.create_new(&identity).unwrap();
         install_test_active_v2_identity(&store, &mapping, false);
 
-        match store.load_active(&mapping).unwrap() {
-            ActiveIdentity::V2(v2) => {
-                store
-                    .validate_active_v2_identity(&mapping)
-                    .expect("active V2 identity must validate");
-                assert!(v2.statement().verify().is_ok(), "active V2 statement must verify");
-            }
+        let active = store.load_active(&mapping).unwrap();
+        let v2 = active.as_v2().expect("active V2 identity must be accessible");
+
+        store
+            .validate_active_v2_identity(&mapping)
+            .expect("active V2 identity must validate");
+        assert!(v2.statement().verify().is_ok(), "active V2 statement must verify");
+
+        match active {
+            ActiveIdentity::V2(_) => {}
             ActiveIdentity::V1(_) => {
                 panic!("active V2 marker must never return V1");
             }

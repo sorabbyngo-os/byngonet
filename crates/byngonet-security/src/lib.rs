@@ -23,6 +23,7 @@ pub mod protocol_auth;
 pub mod protocol_auth_v2;
 pub mod session;
 pub mod session_v2;
+pub mod security_session_v2;
 pub mod storage_key;
 
 #[cfg(target_os = "linux")]

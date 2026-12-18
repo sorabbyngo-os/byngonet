@@ -1,13 +1,10 @@
 //! Byngonet device-to-device communication primitives.
 
-pub mod handshake;
-pub mod session;
+pub mod security_session_v2;
 
-pub use handshake::{
-    AuthenticatedPeer, HandshakeError, HandshakeFinish, HandshakeHello, HandshakeResponse,
-    InitiatorHandshake, ResponderHandshake,
+pub use security_session_v2::{
+    OutboundMessageV2, OutboundSubmissionTokenV2, SecurityMessageV2, SecuritySessionErrorV2,
+    SecuritySessionStateV2, SecuritySessionV2,
 };
 
-pub use session::{SecureSession, SessionError, SessionHandshake, SessionMessage, SessionOffer};
-
-pub use byngonet_security::{IdentityStatement, NodeId, PersistentIdentity};
+pub use byngonet_security::{IdentityStatementV2, NodeIdV2, PersistentIdentityV2};
