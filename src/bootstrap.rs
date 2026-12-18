@@ -13,7 +13,7 @@ use std::sync::Arc;
 use byngonet_security::authority_record::AuthorityRecord;
 use byngonet_security::linux_secret_service::LinuxSecretServiceKeyProvider;
 use byngonet_security::{
-    AuthorityStore, AuthorityStoreError, CountryMapping, PersistentIdentity, SecureIdentityStore,
+    ActiveIdentity, AuthorityStore, AuthorityStoreError, CountryMapping, SecureIdentityStore,
     SecureStoreError, StorageKeyProvider, StorageKeyProviderError,
 };
 
@@ -32,7 +32,7 @@ pub struct BootstrapConfig {
 pub struct ReadyStores {
     identity_store: SecureIdentityStore,
     authority_store: AuthorityStore,
-    identity: PersistentIdentity,
+    identity: ActiveIdentity,
     authority: AuthorityRecord,
 }
 
@@ -48,7 +48,7 @@ impl ReadyStores {
     }
 
     /// Returns the authenticated persistent identity.
-    pub fn identity(&self) -> &PersistentIdentity {
+    pub fn identity(&self) -> &ActiveIdentity {
         &self.identity
     }
 
@@ -181,7 +181,7 @@ fn bootstrap_with_providers(
         .map_err(BootstrapError::AuthorityStoreOpen)?;
 
     // Attempt both loads before classifying either result.
-    let identity_result = identity_store.load(mapping);
+    let identity_result = identity_store.load_active(mapping);
     let authority_result = authority_store.load();
 
     let identity = match identity_result {
@@ -355,7 +355,7 @@ mod tests {
         }
     }
 
-    use byngonet_security::{Continent, STORAGE_KEY_LENGTH};
+    use byngonet_security::{Continent, PersistentIdentity, STORAGE_KEY_LENGTH};
     use zeroize::Zeroizing;
 
     struct FixedKeyProvider {
@@ -395,6 +395,21 @@ mod tests {
         store
             .create_new(&identity)
             .expect("create identity fixture record");
+    }
+
+    fn create_test_v2_identity(
+        directory: &std::path::Path,
+        provider: Arc<dyn StorageKeyProvider>,
+        mapping: &CountryMapping,
+    ) {
+        create_test_identity(directory, Arc::clone(&provider), mapping);
+
+        let store =
+            SecureIdentityStore::open(directory, provider).expect("reopen identity fixture store");
+
+        store
+            .migrate_to_v2(mapping, 1_800_000_700_000)
+            .expect("migrate identity fixture to V2");
     }
 
     fn create_test_authority(directory: &std::path::Path, provider: Arc<dyn StorageKeyProvider>) {
@@ -440,6 +455,43 @@ mod tests {
 
         assert_lock_released(&identity_lock);
         assert_lock_released(&authority_lock);
+    }
+
+    #[test]
+    fn bootstrap_ready_loads_v2_identity() {
+        let directories = BootstrapTestDirectories::new();
+        let mapping = CountryMapping::embedded().expect("load validated country mapping");
+
+        let identity_provider = fixed_provider(0x91);
+        let authority_provider = fixed_provider(0x92);
+
+        create_test_v2_identity(
+            &directories.identity,
+            Arc::clone(&identity_provider),
+            &mapping,
+        );
+        create_test_authority(&directories.authority, Arc::clone(&authority_provider));
+
+        let state = bootstrap_with_providers(
+            directories.identity.clone(),
+            directories.authority.clone(),
+            &mapping,
+            identity_provider,
+            authority_provider,
+        )
+        .expect("bootstrap with active V2 identity");
+
+        let ready = match state {
+            BootstrapState::Ready(ready) => ready,
+            BootstrapState::ProvisioningRequired { .. } => {
+                panic!("active V2 identity and authority must produce Ready");
+            }
+        };
+
+        assert!(
+            matches!(ready.identity(), ActiveIdentity::V2(_)),
+            "bootstrap must expose the authenticated active V2 identity"
+        );
     }
 
     #[test]
