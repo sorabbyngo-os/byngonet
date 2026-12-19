@@ -1,5 +1,6 @@
 //! Byngonet device-to-device communication primitives.
 
+pub mod discovery_backend_v2;
 pub mod discovery_v2;
 pub mod security_session_v2;
 
