@@ -51,6 +51,22 @@ pub enum CoordinatorError {
         connection_id: ConnectionId,
         error: TransportError,
     },
+    ConnectionSendFailed {
+        connection_id: ConnectionId,
+        error: TransportError,
+    },
+    ConnectionReceiveFailed {
+        connection_id: ConnectionId,
+        error: TransportError,
+    },
+    InvalidOutboundMessageLength {
+        connection_id: ConnectionId,
+        length: usize,
+    },
+    InvalidReceivedMessageLength {
+        connection_id: ConnectionId,
+        length: usize,
+    },
     Controller(DiscoveryError),
     BackendStartFailed {
         backend_id: CandidateBackendId,
@@ -120,6 +136,36 @@ impl fmt::Display for CoordinatorError {
                 error,
             } => {
                 write!(f, "connection {connection_id:?} close failed: {error}")
+            }
+            Self::ConnectionSendFailed {
+                connection_id,
+                error,
+            } => {
+                write!(f, "connection {connection_id:?} send failed: {error}")
+            }
+            Self::ConnectionReceiveFailed {
+                connection_id,
+                error,
+            } => {
+                write!(f, "connection {connection_id:?} receive failed: {error}")
+            }
+            Self::InvalidOutboundMessageLength {
+                connection_id,
+                length,
+            } => {
+                write!(
+                    f,
+                    "connection {connection_id:?} rejected outbound message length {length}"
+                )
+            }
+            Self::InvalidReceivedMessageLength {
+                connection_id,
+                length,
+            } => {
+                write!(
+                    f,
+                    "connection {connection_id:?} returned invalid message length {length}"
+                )
             }
             Self::Controller(error) => write!(f, "discovery controller error: {error}"),
             Self::BackendStartFailed {
@@ -611,6 +657,73 @@ impl DiscoveryCoordinator {
         Ok(id)
     }
 
+    /// Submit one complete encoded V2 security message through a private transport.
+    ///
+    /// A successful result confirms local transport submission only.
+    pub(crate) fn send_security_message(
+        &mut self,
+        connection_id: ConnectionId,
+        message: &[u8],
+        deadline: Instant,
+    ) -> Result<(), CoordinatorError> {
+        const MAX_SIZE: usize = byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE;
+
+        if message.is_empty() || message.len() > MAX_SIZE {
+            return Err(CoordinatorError::InvalidOutboundMessageLength {
+                connection_id,
+                length: message.len(),
+            });
+        }
+
+        let entry = self
+            .connections
+            .iter_mut()
+            .find(|entry| entry.id == connection_id)
+            .ok_or(CoordinatorError::ConnectionNotFound(connection_id))?;
+
+        entry
+            .transport
+            .send_message(message, deadline)
+            .map_err(|error| CoordinatorError::ConnectionSendFailed {
+                connection_id,
+                error,
+            })
+    }
+
+    /// Receive exactly one complete encoded V2 security message.
+    ///
+    /// Zero-length and oversized results are rejected. The transport remains
+    /// tracked after I/O errors so the secure manager can close or quarantine it.
+    pub(crate) fn receive_security_message(
+        &mut self,
+        connection_id: ConnectionId,
+        buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
+        deadline: Instant,
+    ) -> Result<usize, CoordinatorError> {
+        let entry = self
+            .connections
+            .iter_mut()
+            .find(|entry| entry.id == connection_id)
+            .ok_or(CoordinatorError::ConnectionNotFound(connection_id))?;
+
+        let length = entry
+            .transport
+            .receive_message(buffer, deadline)
+            .map_err(|error| CoordinatorError::ConnectionReceiveFailed {
+                connection_id,
+                error,
+            })?;
+
+        if length == 0 || length > buffer.len() {
+            return Err(CoordinatorError::InvalidReceivedMessageLength {
+                connection_id,
+                length,
+            });
+        }
+
+        Ok(length)
+    }
+
     /// Explicitly close an established transport.
     ///
     /// A failed close leaves the connection tracked so the caller can retry.
@@ -885,28 +998,58 @@ mod tests {
         fail_connect: Rc<Cell<bool>>,
         close_failures: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
+        control: TransportProbeControl,
+    }
+
+    #[derive(Clone, Default)]
+    struct TransportProbeControl {
+        sent_messages: Rc<RefCell<Vec<Vec<u8>>>>,
+        send_error: Rc<Cell<Option<TransportError>>>,
+        received_message: Rc<RefCell<Vec<u8>>>,
+        reported_receive_length: Rc<Cell<Option<usize>>>,
+        receive_error: Rc<Cell<Option<TransportError>>>,
     }
 
     struct TransportProbe {
         close_failures: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
+        control: TransportProbeControl,
     }
 
     impl ConnectedTransport for TransportProbe {
         fn send_message(
             &mut self,
-            _message: &[u8],
+            message: &[u8],
             _deadline: Instant,
         ) -> Result<(), TransportError> {
-            Ok(())
+            self.control
+                .sent_messages
+                .borrow_mut()
+                .push(message.to_vec());
+            match self.control.send_error.get() {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
         }
 
         fn receive_message(
             &mut self,
-            _buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
+            buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
             _deadline: Instant,
         ) -> Result<usize, TransportError> {
-            Err(TransportError::Timeout)
+            if let Some(error) = self.control.receive_error.get() {
+                return Err(error);
+            }
+
+            let message = self.control.received_message.borrow();
+            let copied = message.len().min(buffer.len());
+            buffer[..copied].copy_from_slice(&message[..copied]);
+
+            Ok(self
+                .control
+                .reported_receive_length
+                .get()
+                .unwrap_or(message.len()))
         }
 
         fn close(&mut self) -> Result<(), TransportError> {
@@ -941,6 +1084,7 @@ mod tests {
             Ok(Box::new(TransportProbe {
                 close_failures: self.close_failures.clone(),
                 close_calls: self.close_calls.clone(),
+                control: self.control.clone(),
             }))
         }
     }
@@ -982,6 +1126,7 @@ mod tests {
                 fail_connect: fail_connect.clone(),
                 close_failures: close_failures.clone(),
                 close_calls: close_calls.clone(),
+                control: TransportProbeControl::default(),
             })
             .unwrap();
 
@@ -1005,6 +1150,54 @@ mod tests {
             close_failures,
             close_calls,
         )
+    }
+
+    fn coordinator_with_controlled_transport(
+        handle_value: u128,
+    ) -> (
+        DiscoveryCoordinator,
+        Instant,
+        CandidateId,
+        TransportProbeControl,
+    ) {
+        let mut coordinator = DiscoveryCoordinator::new_with_connection_limit(
+            DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8).unwrap(),
+            DiscoverySessionConfig::new(16).unwrap(),
+            1,
+            2,
+        )
+        .unwrap();
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        coordinator
+            .register_backend(BackendProbe::new(1, events).with_observation(handle_value))
+            .unwrap();
+
+        let control = TransportProbeControl::default();
+
+        coordinator
+            .register_connector(ConnectorProbe {
+                id: CandidateBackendId::new(1),
+                observed_handles: Rc::new(RefCell::new(Vec::new())),
+                fail_connect: Rc::new(Cell::new(false)),
+                close_failures: Rc::new(Cell::new(0)),
+                close_calls: Rc::new(Cell::new(0)),
+                control: control.clone(),
+            })
+            .unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+        coordinator.poll(now).unwrap();
+
+        let candidate = coordinator
+            .controller
+            .candidates()
+            .next()
+            .expect("backend observation should create a candidate")
+            .id();
+
+        (coordinator, now, candidate, control)
     }
 
     fn coordinator(max_backends: usize) -> DiscoveryCoordinator {
@@ -1355,6 +1548,156 @@ mod tests {
     }
 
     #[test]
+    fn security_transport_send_forwards_exact_message() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(700);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+
+        let message = [0x02, 0x01, 0xAA, 0xBB];
+        coordinator
+            .send_security_message(connection, &message, deadline)
+            .unwrap();
+
+        assert_eq!(&*control.sent_messages.borrow(), &[message.to_vec()]);
+        assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
+    fn security_transport_rejects_invalid_outbound_lengths_before_send() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(701);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+
+        assert_eq!(
+            coordinator.send_security_message(connection, &[], deadline),
+            Err(CoordinatorError::InvalidOutboundMessageLength {
+                connection_id: connection,
+                length: 0,
+            })
+        );
+
+        let oversized = vec![0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE + 1];
+        assert_eq!(
+            coordinator.send_security_message(connection, &oversized, deadline),
+            Err(CoordinatorError::InvalidOutboundMessageLength {
+                connection_id: connection,
+                length: oversized.len(),
+            })
+        );
+
+        assert!(control.sent_messages.borrow().is_empty());
+        assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
+    fn security_transport_receives_one_complete_message() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(702);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+
+        *control.received_message.borrow_mut() = vec![0x02, 0x05, 0x10, 0x20];
+
+        let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+        let length = coordinator
+            .receive_security_message(connection, &mut buffer, deadline)
+            .unwrap();
+
+        assert_eq!(length, 4);
+        assert_eq!(&buffer[..length], &[0x02, 0x05, 0x10, 0x20]);
+        assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
+    fn security_transport_maps_io_failures_and_retains_connection() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(703);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+
+        control.send_error.set(Some(TransportError::IoFailure));
+        assert_eq!(
+            coordinator.send_security_message(connection, &[0x02, 0x01], deadline),
+            Err(CoordinatorError::ConnectionSendFailed {
+                connection_id: connection,
+                error: TransportError::IoFailure,
+            })
+        );
+
+        control.receive_error.set(Some(TransportError::Timeout));
+        let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+        assert_eq!(
+            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            Err(CoordinatorError::ConnectionReceiveFailed {
+                connection_id: connection,
+                error: TransportError::Timeout,
+            })
+        );
+
+        assert_eq!(coordinator.connection_count(), 1);
+        coordinator.close_connection(connection).unwrap();
+        assert_eq!(coordinator.connection_count(), 0);
+    }
+
+    #[test]
+    fn security_transport_rejects_zero_and_oversized_receive_lengths() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(704);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+        let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        control.reported_receive_length.set(Some(0));
+        assert_eq!(
+            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            Err(CoordinatorError::InvalidReceivedMessageLength {
+                connection_id: connection,
+                length: 0,
+            })
+        );
+
+        let invalid_length = buffer.len() + 1;
+        control.reported_receive_length.set(Some(invalid_length));
+        assert_eq!(
+            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            Err(CoordinatorError::InvalidReceivedMessageLength {
+                connection_id: connection,
+                length: invalid_length,
+            })
+        );
+
+        assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
+    fn security_transport_rejects_unknown_connection() {
+        let (mut coordinator, now, candidate, _) = coordinator_with_controlled_transport(705);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+        coordinator.close_connection(connection).unwrap();
+
+        let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert_eq!(
+            coordinator.send_security_message(connection, &[0x02, 0x01], deadline),
+            Err(CoordinatorError::ConnectionNotFound(connection))
+        );
+        assert_eq!(
+            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            Err(CoordinatorError::ConnectionNotFound(connection))
+        );
+    }
+
+    #[test]
     fn connection_forwards_candidate_handle_and_survives_discovery_stop() {
         let (mut coordinator, now, candidate, handles, _, _, _) =
             coordinator_with_candidate(2, 0x1234);
@@ -1476,6 +1819,7 @@ mod tests {
             fail_connect: Rc::new(Cell::new(false)),
             close_failures: Rc::new(Cell::new(0)),
             close_calls: Rc::new(Cell::new(0)),
+            control: TransportProbeControl::default(),
         });
 
         assert_eq!(
@@ -1496,6 +1840,7 @@ mod tests {
             fail_connect: Rc::new(Cell::new(false)),
             close_failures: Rc::new(Cell::new(0)),
             close_calls: Rc::new(Cell::new(0)),
+            control: TransportProbeControl::default(),
         });
 
         assert_eq!(result, Err(CoordinatorError::DuplicateConnector(id)));
@@ -1512,6 +1857,7 @@ mod tests {
             fail_connect: Rc::new(Cell::new(false)),
             close_failures: Rc::new(Cell::new(0)),
             close_calls: Rc::new(Cell::new(0)),
+            control: TransportProbeControl::default(),
         });
 
         assert_eq!(result, Err(CoordinatorError::InvalidState));

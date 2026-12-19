@@ -296,6 +296,35 @@ impl PeerTrustStoreV2 {
         self.persist_with_key(&revoked, true, &key)
     }
 
+    /// Retrieve the verified approval statement for an actively paired peer.
+    ///
+    /// Unknown and revoked peers are not returned. The stored statement is
+    /// re-verified and checked against the record's stable identity binding.
+    pub fn load_paired_statement(
+        &self,
+        node_id: &NodeIdV2,
+    ) -> Result<Option<IdentityStatementV2>, PeerTrustStoreError> {
+        let Some(record) = self.load(node_id)? else {
+            return Ok(None);
+        };
+
+        if record.state() != PeerTrustStateV2::Paired {
+            return Ok(None);
+        }
+
+        let statement = record.approval_statement();
+
+        statement
+            .verify()
+            .map_err(|_| PeerTrustStoreError::InvalidIdentityStatement)?;
+
+        if !Self::same_identity(&record, statement) {
+            return Err(PeerTrustStoreError::IdentityBindingMismatch);
+        }
+
+        Ok(Some(statement.clone()))
+    }
+
     /// Check whether a verified identity matches an actively paired peer.
     ///
     /// The comparison uses the stable identity binding, not the complete
@@ -680,6 +709,35 @@ mod tests {
         assert!(store.load(&fixture_node()).unwrap().is_none());
         assert_eq!(provider.create_calls.load(Ordering::SeqCst), 0);
         assert_eq!(provider.load_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn load_paired_statement_returns_verified_approval_evidence() {
+        let directory = TestDirectory::new();
+        let store = open_store(&directory, Arc::new(MemoryProvider::new()));
+        let node = fixture_node();
+        let statement = fixture_statement(node, [0x42; 32], 1_800_000_000_000);
+
+        assert!(store.load_paired_statement(&node).unwrap().is_none());
+
+        store.approve(&statement, 1_800_000_100_000).unwrap();
+
+        let loaded = store.load_paired_statement(&node).unwrap().unwrap();
+        assert_eq!(loaded, statement);
+        assert!(loaded.verify().is_ok());
+    }
+
+    #[test]
+    fn load_paired_statement_rejects_revoked_peer() {
+        let directory = TestDirectory::new();
+        let store = open_store(&directory, Arc::new(MemoryProvider::new()));
+        let node = fixture_node();
+        let statement = fixture_statement(node, [0x42; 32], 1_800_000_000_000);
+
+        store.approve(&statement, 1_800_000_100_000).unwrap();
+        store.revoke(&node, 1_800_000_200_000).unwrap();
+
+        assert!(store.load_paired_statement(&node).unwrap().is_none());
     }
 
     #[test]
