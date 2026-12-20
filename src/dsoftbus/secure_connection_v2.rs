@@ -10,7 +10,10 @@ use std::collections::HashMap;
 use std::fmt;
 use std::time::Instant;
 
-use byngonet_security::{NodeIdV2, PeerTrustStoreError, PeerTrustStoreV2, PersistentIdentityV2};
+use byngonet_security::{
+    NodeIdV2, PeerTrustStoreError, PeerTrustStoreV2, PersistentIdentityV2,
+    wire_v2::{WireCodecError, decode_security_message_v2, encode_security_message_v2},
+};
 
 use super::security_session_v2::{
     SecuritySessionErrorV2, SecuritySessionStateV2, SecuritySessionV2,
@@ -38,6 +41,7 @@ pub enum SecureConnectionManagerError {
     Coordinator(CoordinatorError),
     PeerTrustStore(PeerTrustStoreError),
     SecuritySession(SecuritySessionErrorV2),
+    WireCodec(WireCodecError),
     PeerNotPaired(NodeIdV2),
     ConnectionNotManaged(ConnectionId),
     ConnectionNotQuarantined(ConnectionId),
@@ -49,6 +53,7 @@ impl fmt::Display for SecureConnectionManagerError {
             Self::Coordinator(error) => write!(f, "discovery coordinator error: {error}"),
             Self::PeerTrustStore(error) => write!(f, "peer trust store error: {error}"),
             Self::SecuritySession(error) => write!(f, "security session error: {error}"),
+            Self::WireCodec(error) => write!(f, "security wire codec error: {error}"),
             Self::PeerNotPaired(node_id) => {
                 write!(f, "peer {node_id:?} has no active approved pairing")
             }
@@ -95,6 +100,12 @@ pub struct SecureConnectionManager<'a> {
     trust_store: &'a PeerTrustStoreV2,
     coordinator: DiscoveryCoordinator,
     connections: HashMap<ConnectionId, ManagedConnection<'a>>,
+}
+
+impl From<WireCodecError> for SecureConnectionManagerError {
+    fn from(error: WireCodecError) -> Self {
+        Self::WireCodec(error)
+    }
 }
 
 impl<'a> SecureConnectionManager<'a> {
@@ -201,6 +212,91 @@ impl<'a> SecureConnectionManager<'a> {
         );
 
         Ok(connection_id)
+    }
+
+    /// Advance one outbound connection's authenticated V2 handshake.
+    pub fn drive_handshake_step(
+        &mut self,
+        connection_id: ConnectionId,
+        deadline: Instant,
+    ) -> Result<SecuritySessionStateV2, SecureConnectionManagerError> {
+        let result = (|| {
+            loop {
+                let outbound = self
+                    .connections
+                    .get_mut(&connection_id)
+                    .ok_or(SecureConnectionManagerError::ConnectionNotManaged(
+                        connection_id,
+                    ))?
+                    .session
+                    .take_outbound()?;
+
+                let Some(outbound) = outbound else { break };
+                let (token, message) = outbound.into_parts();
+
+                let encoded = match encode_security_message_v2(&message) {
+                    Ok(bytes) => bytes,
+                    Err(error) => {
+                        if let Some(c) = self.connections.get_mut(&connection_id) {
+                            let _ = c.session.fail_outbound_submission(token);
+                        }
+                        return Err(SecureConnectionManagerError::WireCodec(error));
+                    }
+                };
+
+                if let Err(error) =
+                    self.coordinator
+                        .send_security_message(connection_id, &encoded, deadline)
+                {
+                    if let Some(c) = self.connections.get_mut(&connection_id) {
+                        let _ = c.session.fail_outbound_submission(token);
+                    }
+                    return Err(error.into());
+                }
+
+                self.connections
+                    .get_mut(&connection_id)
+                    .ok_or(SecureConnectionManagerError::ConnectionNotManaged(
+                        connection_id,
+                    ))?
+                    .session
+                    .confirm_outbound_submission(token)?;
+            }
+
+            let state = self
+                .connections
+                .get(&connection_id)
+                .ok_or(SecureConnectionManagerError::ConnectionNotManaged(
+                    connection_id,
+                ))?
+                .session
+                .state();
+
+            if state == SecuritySessionStateV2::Active {
+                return Ok(state);
+            }
+
+            let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+            let length =
+                self.coordinator
+                    .receive_security_message(connection_id, &mut buffer, deadline)?;
+            let message = decode_security_message_v2(&buffer[..length])?;
+
+            let managed = self.connections.get_mut(&connection_id).ok_or(
+                SecureConnectionManagerError::ConnectionNotManaged(connection_id),
+            )?;
+            managed.session.accept_message(message)?;
+            Ok(managed.session.state())
+        })();
+
+        if result.is_err() {
+            if let Some(managed) = self.connections.get_mut(&connection_id) {
+                managed.quarantined = true;
+                managed.session.close();
+            }
+        }
+
+        result
     }
 
     /// Return the public lifecycle state of a managed connection.
