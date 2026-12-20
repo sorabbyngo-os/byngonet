@@ -657,6 +657,35 @@ impl DiscoveryCoordinator {
         Ok(id)
     }
 
+    /// Register an already accepted inbound transport.
+    ///
+    /// Inbound acceptance is independent of discovery lifecycle, but a
+    /// faulted coordinator cannot accept new transports. On failure, ownership
+    /// of the transport is returned to the caller for cleanup.
+    pub(crate) fn register_accepted_transport(
+        &mut self,
+        transport: Box<dyn ConnectedTransport>,
+    ) -> Result<ConnectionId, (CoordinatorError, Box<dyn ConnectedTransport>)> {
+        if self.state == CoordinatorState::Faulted {
+            return Err((CoordinatorError::InvalidState, transport));
+        }
+
+        if self.connections.len() >= self.max_connections {
+            return Err((CoordinatorError::ConnectionLimitReached, transport));
+        }
+
+        let id_value = match self.next_connection_id {
+            Some(value) => value,
+            None => return Err((CoordinatorError::ConnectionIdExhausted, transport)),
+        };
+
+        let id = ConnectionId::new(id_value);
+        self.next_connection_id = id_value.checked_add(1);
+        self.connections.push(ConnectionEntry { id, transport });
+
+        Ok(id)
+    }
+
     /// Submit one complete encoded V2 security message through a private transport.
     ///
     /// A successful result confirms local transport submission only.
@@ -1211,6 +1240,16 @@ mod tests {
         (coordinator, now, candidate, control)
     }
 
+    fn accepted_transport() -> (Box<dyn ConnectedTransport>, Rc<Cell<usize>>) {
+        let close_calls = Rc::new(Cell::new(0));
+        let transport = Box::new(TransportProbe {
+            close_failures: Rc::new(Cell::new(0)),
+            close_calls: close_calls.clone(),
+            control: TransportProbeControl::default(),
+        });
+        (transport, close_calls)
+    }
+
     fn coordinator(max_backends: usize) -> DiscoveryCoordinator {
         DiscoveryCoordinator::new(
             DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8).unwrap(),
@@ -1218,6 +1257,73 @@ mod tests {
             max_backends,
         )
         .unwrap()
+    }
+
+    #[test]
+    fn accepted_transport_registers_while_discovery_is_stopped() {
+        let mut coordinator = coordinator(1);
+        let (transport, _) = accepted_transport();
+        let connection = match coordinator.register_accepted_transport(transport) {
+            Ok(id) => id,
+            Err((error, _)) => panic!("unexpected registration error: {error:?}"),
+        };
+
+        assert_eq!(connection.as_u64(), 1);
+        assert_eq!(coordinator.connection_count(), 1);
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+    }
+
+    #[test]
+    fn accepted_transport_obeys_shared_connection_limit() {
+        let (mut coordinator, now, candidate, _, _, _, _) = coordinator_with_candidate(1, 610);
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+
+        let (transport, close_calls) = accepted_transport();
+        let (error, mut returned) = coordinator
+            .register_accepted_transport(transport)
+            .unwrap_err();
+
+        assert_eq!(error, CoordinatorError::ConnectionLimitReached);
+        assert_eq!(coordinator.connection_count(), 1);
+        returned.close().unwrap();
+        assert_eq!(close_calls.get(), 1);
+    }
+
+    #[test]
+    fn accepted_transport_uses_shared_connection_id_allocator() {
+        let mut coordinator = coordinator(2);
+        let (first, _) = accepted_transport();
+        let first_id = match coordinator.register_accepted_transport(first) {
+            Ok(id) => id,
+            Err((error, _)) => panic!("unexpected registration error: {error:?}"),
+        };
+        let (second, _) = accepted_transport();
+        let second_id = match coordinator.register_accepted_transport(second) {
+            Ok(id) => id,
+            Err((error, _)) => panic!("unexpected registration error: {error:?}"),
+        };
+
+        assert_eq!(first_id.as_u64(), 1);
+        assert_eq!(second_id.as_u64(), 2);
+    }
+
+    #[test]
+    fn accepted_transport_rejects_faulted_coordinator_and_returns_transport() {
+        let mut coordinator = coordinator(1);
+        coordinator.state = CoordinatorState::Faulted;
+        let (transport, close_calls) = accepted_transport();
+
+        let (error, mut returned) = coordinator
+            .register_accepted_transport(transport)
+            .unwrap_err();
+
+        assert_eq!(error, CoordinatorError::InvalidState);
+        assert_eq!(coordinator.connection_count(), 0);
+        returned.close().unwrap();
+        assert_eq!(close_calls.get(), 1);
     }
 
     #[test]
