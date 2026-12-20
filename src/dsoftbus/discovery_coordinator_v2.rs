@@ -756,6 +756,17 @@ impl DiscoveryCoordinator {
         self.candidate_handles.len()
     }
 
+    /// IDs of candidates currently retained by the discovery controller.
+    ///
+    /// Call `poll` first when current-time expiry processing is required.
+    /// This exposes no backend handles, endpoints, or transport objects.
+    pub fn candidate_ids(&self) -> Vec<super::discovery_v2::CandidateId> {
+        self.controller
+            .candidates()
+            .map(|candidate| candidate.id())
+            .collect()
+    }
+
     fn prune_candidate_handles(&mut self) {
         self.candidate_handles.retain(|mapping| {
             self.controller
@@ -1363,6 +1374,36 @@ mod tests {
 
         coordinator.stop().unwrap();
         assert_eq!(coordinator.candidate_handle_count(), 0);
+    }
+
+    #[test]
+    fn candidate_ids_tracks_retained_candidates_and_expiry() {
+        let mut coordinator = coordinator(1);
+        let events = Rc::new(RefCell::new(Vec::new()));
+
+        let probe = BackendProbe::new(1, events).with_observation(77);
+        let emit_control = probe.emit_enabled.clone();
+        coordinator.register_backend(probe).unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+
+        assert_eq!(coordinator.poll(now).unwrap(), 1);
+
+        let candidate_ids = coordinator.candidate_ids();
+        assert_eq!(candidate_ids.len(), 1);
+        assert_eq!(
+            candidate_ids[0].as_u64(),
+            coordinator.candidate_ids()[0].as_u64()
+        );
+
+        emit_control.set(false);
+        let after_ttl = now + Duration::from_secs(10);
+
+        assert_eq!(coordinator.poll(after_ttl).unwrap(), 0);
+        assert!(coordinator.candidate_ids().is_empty());
+
+        coordinator.stop().unwrap();
     }
 
     #[test]
