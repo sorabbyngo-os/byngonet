@@ -489,7 +489,7 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
     use byngonet_security::{STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProviderError};
@@ -668,6 +668,45 @@ mod tests {
         }
     }
 
+    struct DuplexTransportProbe {
+        inbound: mpsc::Receiver<Vec<u8>>,
+        outbound: mpsc::Sender<Vec<u8>>,
+    }
+
+    impl ConnectedTransport for DuplexTransportProbe {
+        fn send_message(
+            &mut self,
+            message: &[u8],
+            _deadline: Instant,
+        ) -> Result<(), TransportError> {
+            self.outbound
+                .send(message.to_vec())
+                .map_err(|_| TransportError::Closed)
+        }
+
+        fn receive_message(
+            &mut self,
+            buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
+            _deadline: Instant,
+        ) -> Result<usize, TransportError> {
+            let message = self
+                .inbound
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|_| TransportError::IoFailure)?;
+
+            if message.len() > buffer.len() {
+                return Err(TransportError::MessageTooLarge);
+            }
+
+            buffer[..message.len()].copy_from_slice(&message);
+            Ok(message.len())
+        }
+
+        fn close(&mut self) -> Result<(), TransportError> {
+            Ok(())
+        }
+    }
+
     fn encoded_initiator_hello(
         peer_identity: &PersistentIdentityV2,
         local_identity: &PersistentIdentityV2,
@@ -782,6 +821,118 @@ mod tests {
         // Candidate IDs are identifiers only; no candidate handle or
         // transport is exposed through this accessor.
         assert!(retained_id.as_u64() > 0);
+    }
+
+    #[test]
+    fn completes_inbound_responder_handshake_with_approved_peer() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let responder_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let initiator_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(initiator_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let mut initiator = SecuritySessionV2::start_initiator(
+            &initiator_identity,
+            responder_identity.statement().clone(),
+        )
+        .unwrap();
+
+        let hello_outbound = initiator
+            .take_outbound()
+            .unwrap()
+            .expect("initiator should queue hello");
+        let (hello_token, hello) = hello_outbound.into_parts();
+
+        assert!(matches!(hello, SecurityMessageV2::HandshakeHello(_)));
+
+        let encoded_hello = encode_security_message_v2(&hello).unwrap();
+        initiator.confirm_outbound_submission(hello_token).unwrap();
+
+        // The two channels model a duplex transport:
+        // responder -> initiator, and initiator -> responder.
+        let (to_responder_tx, to_responder_rx) = mpsc::channel::<Vec<u8>>();
+        let (to_initiator_tx, to_initiator_rx) = mpsc::channel::<Vec<u8>>();
+
+        to_responder_tx.send(encoded_hello).unwrap();
+
+        let transport = DuplexTransportProbe {
+            inbound: to_responder_rx,
+            outbound: to_initiator_tx,
+        };
+
+        let mut manager = SecureConnectionManager::new(
+            &responder_identity,
+            &trust_store,
+            inbound_test_coordinator(),
+        );
+
+        let connection_id = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .unwrap();
+
+        assert_eq!(
+            manager.security_session_state(connection_id),
+            Some(SecuritySessionStateV2::Handshake)
+        );
+
+        let initiator_state = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let mut initiator = initiator;
+
+                while let Ok(encoded) = to_initiator_rx.recv() {
+                    let message = decode_security_message_v2(&encoded).unwrap();
+                    initiator.accept_message(message).unwrap();
+
+                    loop {
+                        let Some(outbound) = initiator.take_outbound().unwrap() else {
+                            break;
+                        };
+
+                        let (token, message) = outbound.into_parts();
+                        let encoded = encode_security_message_v2(&message).unwrap();
+
+                        to_responder_tx.send(encoded).unwrap();
+                        initiator.confirm_outbound_submission(token).unwrap();
+                    }
+
+                    if initiator.state() == SecuritySessionStateV2::Active {
+                        break;
+                    }
+                }
+
+                initiator.state()
+            });
+
+            let mut responder_state = SecuritySessionStateV2::Handshake;
+
+            for _ in 0..6 {
+                responder_state = manager
+                    .drive_handshake_step(connection_id, Instant::now() + Duration::from_secs(5))
+                    .unwrap();
+
+                if responder_state == SecuritySessionStateV2::Active {
+                    break;
+                }
+            }
+
+            assert_eq!(responder_state, SecuritySessionStateV2::Active);
+
+            peer.join().expect("initiator peer thread should complete")
+        });
+
+        assert_eq!(initiator_state, SecuritySessionStateV2::Active);
+        assert_eq!(
+            manager.security_session_state(connection_id),
+            Some(SecuritySessionStateV2::Active)
+        );
+        assert_eq!(
+            manager.connection_state(connection_id),
+            Some(ManagedConnectionStateV2::Active)
+        );
     }
 
     #[test]
