@@ -4,14 +4,14 @@
 //! session. It borrows the bootstrap-owned local identity and peer trust store.
 //! Raw transports and the coordinator are never exposed to callers.
 //!
-//! Handshake message exchange is intentionally implemented in the next step.
-
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Instant;
 
 use byngonet_security::{
     NodeIdV2, PeerTrustStoreError, PeerTrustStoreV2, PersistentIdentityV2,
+    handshake_v2::HandshakeHelloV2,
+    security_session_v2::SecurityMessageV2,
     wire_v2::{WireCodecError, decode_security_message_v2, encode_security_message_v2},
 };
 
@@ -19,7 +19,7 @@ use super::security_session_v2::{
     SecuritySessionErrorV2, SecuritySessionStateV2, SecuritySessionV2,
 };
 
-use super::connector_v2::{CandidateConnector, ConnectionId};
+use super::connector_v2::{CandidateConnector, ConnectedTransport, ConnectionId};
 use super::discovery_backend_v2::DiscoveryBackend;
 use super::discovery_coordinator_v2::{CoordinatorError, CoordinatorState, DiscoveryCoordinator};
 use super::discovery_v2::CandidateId;
@@ -39,10 +39,12 @@ pub enum ManagedConnectionStateV2 {
 #[derive(Debug)]
 pub enum SecureConnectionManagerError {
     Coordinator(CoordinatorError),
+    InboundTransportRejected(RejectedInboundTransport),
     PeerTrustStore(PeerTrustStoreError),
     SecuritySession(SecuritySessionErrorV2),
     WireCodec(WireCodecError),
     PeerNotPaired(NodeIdV2),
+    InvalidInboundHandshakeMessage,
     ConnectionNotManaged(ConnectionId),
     ConnectionNotQuarantined(ConnectionId),
 }
@@ -51,11 +53,17 @@ impl fmt::Display for SecureConnectionManagerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Coordinator(error) => write!(f, "discovery coordinator error: {error}"),
+            Self::InboundTransportRejected(rejection) => {
+                write!(f, "inbound transport rejected: {:?}", rejection.error)
+            }
             Self::PeerTrustStore(error) => write!(f, "peer trust store error: {error}"),
             Self::SecuritySession(error) => write!(f, "security session error: {error}"),
             Self::WireCodec(error) => write!(f, "security wire codec error: {error}"),
             Self::PeerNotPaired(node_id) => {
                 write!(f, "peer {node_id:?} has no active approved pairing")
+            }
+            Self::InvalidInboundHandshakeMessage => {
+                write!(f, "first inbound security message is not a handshake hello")
             }
             Self::ConnectionNotManaged(id) => {
                 write!(f, "connection {id:?} is not managed by this manager")
@@ -93,6 +101,28 @@ struct ManagedConnection<'a> {
     quarantined: bool,
 }
 
+/// A rejected inbound transport returned to its caller when registration
+/// fails, preserving ownership so the caller can close or otherwise handle it.
+pub struct RejectedInboundTransport {
+    pub error: CoordinatorError,
+    transport: Box<dyn ConnectedTransport>,
+}
+
+impl RejectedInboundTransport {
+    /// Recover the transport and its registration error.
+    pub fn into_parts(self) -> (CoordinatorError, Box<dyn ConnectedTransport>) {
+        (self.error, self.transport)
+    }
+}
+
+impl fmt::Debug for RejectedInboundTransport {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("RejectedInboundTransport")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Owns discovery coordination and the security sessions for established
 /// transports while borrowing bootstrap-owned identity and trust state.
 pub struct SecureConnectionManager<'a> {
@@ -100,6 +130,7 @@ pub struct SecureConnectionManager<'a> {
     trust_store: &'a PeerTrustStoreV2,
     coordinator: DiscoveryCoordinator,
     connections: HashMap<ConnectionId, ManagedConnection<'a>>,
+    quarantined_inbound: HashSet<ConnectionId>,
 }
 
 impl From<WireCodecError> for SecureConnectionManagerError {
@@ -122,6 +153,7 @@ impl<'a> SecureConnectionManager<'a> {
             trust_store,
             coordinator,
             connections: HashMap::new(),
+            quarantined_inbound: HashSet::new(),
         }
     }
 
@@ -130,9 +162,10 @@ impl<'a> SecureConnectionManager<'a> {
         self.coordinator.state()
     }
 
-    /// Number of transports retained by the manager.
+    /// Number of transports retained by the manager, including cleanup-only
+    /// inbound transports that could not be closed.
     pub fn connection_count(&self) -> usize {
-        self.connections.len()
+        self.connections.len() + self.quarantined_inbound.len()
     }
 
     /// IDs of candidates currently retained by the discovery coordinator.
@@ -179,6 +212,64 @@ impl<'a> SecureConnectionManager<'a> {
     pub fn stop(&mut self) -> Result<(), SecureConnectionManagerError> {
         self.coordinator.stop()?;
         Ok(())
+    }
+
+    /// Accept an inbound transport only after verifying its first security message
+    /// is a handshake hello from an already-approved peer.
+    ///
+    /// Registration transfers transport ownership to the coordinator. If any
+    /// subsequent step fails, the manager closes the transport; a failed close
+    /// leaves a cleanup-only quarantined connection for retry.
+    pub fn accept_inbound_transport(
+        &mut self,
+        transport: Box<dyn ConnectedTransport>,
+        deadline: Instant,
+    ) -> Result<ConnectionId, SecureConnectionManagerError> {
+        let connection_id = match self.coordinator.register_accepted_transport(transport) {
+            Ok(id) => id,
+            Err((error, transport)) => {
+                return Err(SecureConnectionManagerError::InboundTransportRejected(
+                    RejectedInboundTransport { error, transport },
+                ));
+            }
+        };
+
+        let result = (|| {
+            let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+            let length =
+                self.coordinator
+                    .receive_security_message(connection_id, &mut buffer, deadline)?;
+            let message = decode_security_message_v2(&buffer[..length])?;
+
+            let hello: HandshakeHelloV2 = match message {
+                SecurityMessageV2::HandshakeHello(hello) => hello,
+                _ => return Err(SecureConnectionManagerError::InvalidInboundHandshakeMessage),
+            };
+
+            let peer_id = *hello.initiator.node_id();
+            if !self.trust_store.is_authorized(&hello.initiator)? {
+                return Err(SecureConnectionManagerError::PeerNotPaired(peer_id));
+            }
+
+            let session = SecuritySessionV2::accept_hello(self.identity, hello)?;
+            self.connections.insert(
+                connection_id,
+                ManagedConnection {
+                    session,
+                    quarantined: false,
+                },
+            );
+            Ok(())
+        })();
+
+        if let Err(error) = result {
+            if self.coordinator.close_connection(connection_id).is_err() {
+                self.quarantined_inbound.insert(connection_id);
+            }
+            return Err(error);
+        }
+
+        Ok(connection_id)
     }
 
     /// Establish a transport only for a peer with a currently approved pairing.
@@ -304,7 +395,12 @@ impl<'a> SecureConnectionManager<'a> {
         &self,
         connection_id: ConnectionId,
     ) -> Option<ManagedConnectionStateV2> {
-        let managed = self.connections.get(&connection_id)?;
+        let Some(managed) = self.connections.get(&connection_id) else {
+            return self
+                .quarantined_inbound
+                .contains(&connection_id)
+                .then_some(ManagedConnectionStateV2::Quarantined);
+        };
 
         if managed.quarantined {
             return Some(ManagedConnectionStateV2::Quarantined);
@@ -364,6 +460,12 @@ impl<'a> SecureConnectionManager<'a> {
         &mut self,
         connection_id: ConnectionId,
     ) -> Result<(), SecureConnectionManagerError> {
+        if self.quarantined_inbound.contains(&connection_id) {
+            self.coordinator.close_connection(connection_id)?;
+            self.quarantined_inbound.remove(&connection_id);
+            return Ok(());
+        }
+
         let managed = self.connections.get(&connection_id).ok_or(
             SecureConnectionManagerError::ConnectionNotManaged(connection_id),
         )?;
@@ -504,6 +606,136 @@ mod tests {
         }
     }
 
+    use std::cell::Cell;
+    use std::collections::VecDeque;
+    use std::rc::Rc;
+
+    use super::super::connector_v2::TransportError;
+
+    #[derive(Clone, Default)]
+    struct InboundTransportControl {
+        close_failures: Rc<Cell<usize>>,
+        close_calls: Rc<Cell<usize>>,
+    }
+
+    struct InboundTransportProbe {
+        inbound: VecDeque<Vec<u8>>,
+        control: InboundTransportControl,
+    }
+
+    impl InboundTransportProbe {
+        fn new(message: Vec<u8>, control: InboundTransportControl) -> Self {
+            Self {
+                inbound: VecDeque::from([message]),
+                control,
+            }
+        }
+    }
+
+    impl ConnectedTransport for InboundTransportProbe {
+        fn send_message(
+            &mut self,
+            _message: &[u8],
+            _deadline: Instant,
+        ) -> Result<(), TransportError> {
+            Ok(())
+        }
+
+        fn receive_message(
+            &mut self,
+            buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
+            _deadline: Instant,
+        ) -> Result<usize, TransportError> {
+            let message = self.inbound.pop_front().ok_or(TransportError::Closed)?;
+            if message.len() > buffer.len() {
+                return Err(TransportError::MessageTooLarge);
+            }
+            buffer[..message.len()].copy_from_slice(&message);
+            Ok(message.len())
+        }
+
+        fn close(&mut self) -> Result<(), TransportError> {
+            self.control
+                .close_calls
+                .set(self.control.close_calls.get() + 1);
+            let remaining = self.control.close_failures.get();
+            if remaining > 0 {
+                self.control.close_failures.set(remaining - 1);
+                Err(TransportError::IoFailure)
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn encoded_initiator_hello(
+        peer_identity: &PersistentIdentityV2,
+        local_identity: &PersistentIdentityV2,
+    ) -> Vec<u8> {
+        let mut session =
+            byngonet_security::security_session_v2::SecuritySessionV2::start_initiator(
+                peer_identity,
+                local_identity.statement().clone(),
+            )
+            .expect("create initiator session");
+
+        let outbound = session
+            .take_outbound()
+            .expect("read initiator outbound state")
+            .expect("initiator should queue hello");
+        let (_token, message) = outbound.into_parts();
+
+        assert!(
+            matches!(&message, SecurityMessageV2::HandshakeHello(_)),
+            "initiator should produce HandshakeHello first"
+        );
+
+        encode_security_message_v2(&message).expect("encode initiator hello")
+    }
+
+    fn encoded_handshake_response(
+        peer_identity: &PersistentIdentityV2,
+        local_identity: &PersistentIdentityV2,
+    ) -> Vec<u8> {
+        let hello_bytes = encoded_initiator_hello(peer_identity, local_identity);
+        let hello_message =
+            decode_security_message_v2(&hello_bytes).expect("decode generated hello");
+
+        let SecurityMessageV2::HandshakeHello(hello) = hello_message else {
+            panic!("generated message should be HandshakeHello");
+        };
+
+        let mut responder =
+            byngonet_security::security_session_v2::SecuritySessionV2::accept_hello(
+                local_identity,
+                hello,
+            )
+            .expect("accept generated hello");
+
+        let outbound = responder
+            .take_outbound()
+            .expect("read responder outbound state")
+            .expect("responder should queue handshake response");
+        let (_token, message) = outbound.into_parts();
+
+        assert!(
+            matches!(&message, SecurityMessageV2::HandshakeResponse(_)),
+            "responder should produce HandshakeResponse"
+        );
+
+        encode_security_message_v2(&message).expect("encode handshake response")
+    }
+
+    fn inbound_test_coordinator() -> DiscoveryCoordinator {
+        DiscoveryCoordinator::new(
+            DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8)
+                .expect("valid discovery limits"),
+            DiscoverySessionConfig::new(16).expect("valid session configuration"),
+            1,
+        )
+        .expect("create discovery coordinator")
+    }
+
     #[test]
     fn manager_candidate_ids_track_retention_and_expiry() {
         let directory = TestDirectory::new();
@@ -550,5 +782,120 @@ mod tests {
         // Candidate IDs are identifiers only; no candidate handle or
         // transport is exposed through this accessor.
         assert!(retained_id.as_u64() > 0);
+    }
+
+    #[test]
+    fn accepts_inbound_hello_from_approved_peer() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(peer_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let transport = InboundTransportProbe::new(message, InboundTransportControl::default());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let id = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .unwrap();
+
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(id),
+            Some(ManagedConnectionStateV2::Handshake)
+        );
+        assert!(manager.security_session_state(id).is_some());
+    }
+
+    #[test]
+    fn rejects_inbound_hello_from_unpaired_peer() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let result = manager.accept_inbound_transport(Box::new(transport), Instant::now());
+
+        assert!(matches!(
+            result,
+            Err(SecureConnectionManagerError::PeerNotPaired(_))
+        ));
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 0);
+    }
+
+    #[test]
+    fn rejects_non_hello_as_first_inbound_message() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        let message = encoded_handshake_response(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let result = manager.accept_inbound_transport(Box::new(transport), Instant::now());
+
+        assert!(matches!(
+            result,
+            Err(SecureConnectionManagerError::InvalidInboundHandshakeMessage)
+        ));
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 0);
+    }
+
+    #[test]
+    fn retains_failed_inbound_close_for_retry() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        control.close_failures.set(1);
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let result = manager.accept_inbound_transport(Box::new(transport), Instant::now());
+
+        assert!(matches!(
+            result,
+            Err(SecureConnectionManagerError::PeerNotPaired(_))
+        ));
+
+        let retained_id = ConnectionId::new(1);
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(retained_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(manager.security_session_state(retained_id), None);
+
+        manager.retry_quarantined_close(retained_id).unwrap();
+
+        assert_eq!(control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(retained_id), None);
     }
 }
