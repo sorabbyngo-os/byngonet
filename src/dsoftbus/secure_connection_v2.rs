@@ -225,6 +225,15 @@ impl<'a> SecureConnectionManager<'a> {
         transport: Box<dyn ConnectedTransport>,
         deadline: Instant,
     ) -> Result<ConnectionId, SecureConnectionManagerError> {
+        if deadline <= Instant::now() {
+            return Err(SecureConnectionManagerError::InboundTransportRejected(
+                RejectedInboundTransport {
+                    error: CoordinatorError::InvalidConnectionDeadline,
+                    transport,
+                },
+            ));
+        }
+
         let connection_id = match self.coordinator.register_accepted_transport(transport) {
             Ok(id) => id,
             Err((error, transport)) => {
@@ -885,7 +894,7 @@ mod tests {
         );
 
         let connection_id = manager
-            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5))
             .unwrap();
 
         assert_eq!(
@@ -950,6 +959,59 @@ mod tests {
     }
 
     #[test]
+    fn rejects_expired_inbound_deadline_without_registering_transport() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(peer_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let expired_deadline = Instant::now()
+            .checked_sub(Duration::from_secs(1))
+            .expect("one second subtraction should be representable");
+
+        let error = manager
+            .accept_inbound_transport(Box::new(transport), expired_deadline)
+            .expect_err("expired inbound deadline should be rejected");
+
+        let (coordinator_error, transport) = match error {
+            SecureConnectionManagerError::InboundTransportRejected(rejection) => {
+                rejection.into_parts()
+            }
+            other => panic!("unexpected error for expired deadline: {other:?}"),
+        };
+
+        assert!(matches!(
+            coordinator_error,
+            CoordinatorError::InvalidConnectionDeadline
+        ));
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(control.close_calls.get(), 0);
+
+        // The returned transport remains usable and its first message is intact.
+        let id = manager
+            .accept_inbound_transport(transport, Instant::now() + Duration::from_secs(5))
+            .expect("returned transport should be accepted with a valid deadline");
+
+        assert_eq!(id, ConnectionId::new(1));
+        assert_eq!(manager.connection_count(), 1);
+
+        manager.close_connection(id).unwrap();
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(control.close_calls.get(), 1);
+    }
+
+    #[test]
     fn accepts_inbound_hello_from_approved_peer() {
         let directory = TestDirectory::new();
         let provider = Arc::new(MemoryProvider::new());
@@ -967,7 +1029,7 @@ mod tests {
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
         let id = manager
-            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5))
             .unwrap();
 
         assert_eq!(manager.connection_count(), 1);
@@ -992,7 +1054,8 @@ mod tests {
         let mut manager =
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
-        let result = manager.accept_inbound_transport(Box::new(transport), Instant::now());
+        let result = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5));
 
         assert!(matches!(
             result,
@@ -1016,7 +1079,8 @@ mod tests {
         let mut manager =
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
-        let result = manager.accept_inbound_transport(Box::new(transport), Instant::now());
+        let result = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5));
 
         assert!(matches!(
             result,
@@ -1041,7 +1105,8 @@ mod tests {
         let mut manager =
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
-        let result = manager.accept_inbound_transport(Box::new(transport), Instant::now());
+        let result = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5));
 
         assert!(matches!(
             result,
@@ -1083,7 +1148,7 @@ mod tests {
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
         let id = manager
-            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5))
             .unwrap();
 
         control.send_failures.set(1);
@@ -1128,7 +1193,7 @@ mod tests {
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
         let id = manager
-            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5))
             .unwrap();
 
         control.receive_failures.set(1);
@@ -1173,7 +1238,7 @@ mod tests {
             SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
 
         let id = manager
-            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5))
             .unwrap();
 
         control.close_failures.set(1);
