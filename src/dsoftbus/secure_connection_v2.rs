@@ -614,6 +614,8 @@ mod tests {
 
     #[derive(Clone, Default)]
     struct InboundTransportControl {
+        send_failures: Rc<Cell<usize>>,
+        receive_failures: Rc<Cell<usize>>,
         close_failures: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
     }
@@ -638,6 +640,12 @@ mod tests {
             _message: &[u8],
             _deadline: Instant,
         ) -> Result<(), TransportError> {
+            let remaining = self.control.send_failures.get();
+            if remaining > 0 {
+                self.control.send_failures.set(remaining - 1);
+                return Err(TransportError::IoFailure);
+            }
+
             Ok(())
         }
 
@@ -646,6 +654,12 @@ mod tests {
             buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
             _deadline: Instant,
         ) -> Result<usize, TransportError> {
+            let remaining = self.control.receive_failures.get();
+            if remaining > 0 {
+                self.control.receive_failures.set(remaining - 1);
+                return Err(TransportError::IoFailure);
+            }
+
             let message = self.inbound.pop_front().ok_or(TransportError::Closed)?;
             if message.len() > buffer.len() {
                 return Err(TransportError::MessageTooLarge);
@@ -1048,5 +1062,140 @@ mod tests {
         assert_eq!(control.close_calls.get(), 2);
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.connection_state(retained_id), None);
+    }
+
+    #[test]
+    fn quarantines_managed_connection_after_handshake_send_failure() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(peer_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let id = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .unwrap();
+
+        control.send_failures.set(1);
+
+        let result = manager.drive_handshake_step(id, Instant::now() + Duration::from_secs(5));
+
+        assert!(result.is_err());
+        assert_eq!(
+            manager.connection_state(id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.security_session_state(id),
+            Some(SecuritySessionStateV2::Closed)
+        );
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(control.close_calls.get(), 0);
+
+        manager.retry_quarantined_close(id).unwrap();
+
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(id), None);
+    }
+
+    #[test]
+    fn quarantines_managed_connection_after_handshake_receive_failure() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(peer_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let id = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .unwrap();
+
+        control.receive_failures.set(1);
+
+        let result = manager.drive_handshake_step(id, Instant::now() + Duration::from_secs(5));
+
+        assert!(result.is_err());
+        assert_eq!(
+            manager.connection_state(id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.security_session_state(id),
+            Some(SecuritySessionStateV2::Closed)
+        );
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(control.close_calls.get(), 0);
+
+        manager.retry_quarantined_close(id).unwrap();
+
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(id), None);
+    }
+
+    #[test]
+    fn retries_failed_close_of_managed_connection() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(peer_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let id = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now())
+            .unwrap();
+
+        control.close_failures.set(1);
+
+        assert!(manager.close_connection(id).is_err());
+
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.security_session_state(id),
+            Some(SecuritySessionStateV2::Closed)
+        );
+
+        manager.retry_quarantined_close(id).unwrap();
+
+        assert_eq!(control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(id), None);
+        assert_eq!(manager.security_session_state(id), None);
     }
 }
