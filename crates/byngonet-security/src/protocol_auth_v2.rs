@@ -14,12 +14,9 @@ use std::fmt;
 
 const IDENTITY_FORMAT_VERSION: u16 = 2;
 
-const HANDSHAKE_RESPONDER_DOMAIN: &[u8] =
-    b"SORABBYNGO-BYNGONET-IDENTITY-HANDSHAKE-V2-RESPONDER\0";
-const HANDSHAKE_INITIATOR_DOMAIN: &[u8] =
-    b"SORABBYNGO-BYNGONET-IDENTITY-HANDSHAKE-V2-INITIATOR\0";
-const SESSION_OFFER_DOMAIN: &[u8] =
-    b"SORABBYNGO-BYNGONET-IDENTITY-SESSION-OFFER-V2\0";
+const HANDSHAKE_RESPONDER_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-IDENTITY-HANDSHAKE-V2-RESPONDER\0";
+const HANDSHAKE_INITIATOR_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-IDENTITY-HANDSHAKE-V2-INITIATOR\0";
+const SESSION_OFFER_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-IDENTITY-SESSION-OFFER-V2\0";
 
 #[derive(Debug)]
 pub enum ProtocolAuthV2Error {
@@ -32,14 +29,10 @@ pub enum ProtocolAuthV2Error {
 impl fmt::Display for ProtocolAuthV2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let message = match self {
-            Self::InvalidIdentityStatement =>
-                "V2 protocol identity statement is invalid",
-            Self::LocalKeyMismatch =>
-                "local signing key does not match V2 identity statement",
-            Self::IdentityMismatch =>
-                "V2 protocol identity references do not match",
-            Self::InvalidSignature =>
-                "V2 protocol signature verification failed",
+            Self::InvalidIdentityStatement => "V2 protocol identity statement is invalid",
+            Self::LocalKeyMismatch => "local signing key does not match V2 identity statement",
+            Self::IdentityMismatch => "V2 protocol identity references do not match",
+            Self::InvalidSignature => "V2 protocol signature verification failed",
         };
 
         f.write_str(message)
@@ -48,9 +41,7 @@ impl fmt::Display for ProtocolAuthV2Error {
 
 impl std::error::Error for ProtocolAuthV2Error {}
 
-fn validate_statement(
-    statement: &IdentityStatementV2,
-) -> Result<(), ProtocolAuthV2Error> {
+fn validate_statement(statement: &IdentityStatementV2) -> Result<(), ProtocolAuthV2Error> {
     statement
         .verify()
         .map_err(|_| ProtocolAuthV2Error::InvalidIdentityStatement)
@@ -62,9 +53,7 @@ fn validate_local_key(
 ) -> Result<(), ProtocolAuthV2Error> {
     validate_statement(statement)?;
 
-    if statement.public_key() != key_pair.public_key()
-        || statement.key_id() != key_pair.key_id()
-    {
+    if statement.public_key() != key_pair.public_key() || statement.key_id() != key_pair.key_id() {
         return Err(ProtocolAuthV2Error::LocalKeyMismatch);
     }
 
@@ -86,10 +75,7 @@ fn verify_signature(
         .map_err(|_| ProtocolAuthV2Error::InvalidSignature)
 }
 
-fn append_identity(
-    output: &mut Vec<u8>,
-    statement: &IdentityStatementV2,
-) {
+fn append_identity(output: &mut Vec<u8>, statement: &IdentityStatementV2) {
     let bytes = statement.to_bytes();
     output.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
     output.extend_from_slice(&bytes);
@@ -226,9 +212,7 @@ pub struct SessionOfferContextV2<'a> {
     pub nonce: &'a [u8; 32],
 }
 
-fn session_offer_transcript_v2(
-    context: &SessionOfferContextV2<'_>,
-) -> Vec<u8> {
+fn session_offer_transcript_v2(context: &SessionOfferContextV2<'_>) -> Vec<u8> {
     let sender_node_id = context.sender_node_id.as_bytes();
     let peer_node_id = context.peer_node_id.as_bytes();
 
@@ -254,9 +238,7 @@ fn session_offer_transcript_v2(
     output
 }
 
-fn validate_offer_context(
-    context: &SessionOfferContextV2<'_>,
-) -> Result<(), ProtocolAuthV2Error> {
+fn validate_offer_context(context: &SessionOfferContextV2<'_>) -> Result<(), ProtocolAuthV2Error> {
     validate_statement(context.sender)?;
     validate_statement(context.peer)?;
 
@@ -293,10 +275,8 @@ pub fn verify_session_offer_v2(
     verify_signature(context.sender, &message, signature)
 }
 
-
 /// Domain separating the verified V2 handshake binding from other hashes.
-const HANDSHAKE_BINDING_DOMAIN_V2: &[u8] =
-    b"SORABBYNGO-BYNGONET-HANDSHAKE-BINDING-V2\0";
+const HANDSHAKE_BINDING_DOMAIN_V2: &[u8] = b"SORABBYNGO-BYNGONET-HANDSHAKE-BINDING-V2\0";
 
 /// Verify both role-specific proofs and derive a digest binding the
 /// authenticated identities, protocol version, nonces, and signatures.
@@ -382,12 +362,7 @@ mod tests {
         let node_id = NodeIdV2::from_bytes([node_byte; 32]).unwrap();
         let key_pair = DeviceKeyPair::from_seed(&[seed; 32]);
 
-        let statement = IdentityStatementV2::create(
-            node_id,
-            &key_pair,
-            1_800_000_000_000,
-        )
-        .unwrap();
+        let statement = IdentityStatementV2::create(node_id, &key_pair, 1_800_000_000_000).unwrap();
 
         (statement, key_pair)
     }
@@ -440,14 +415,17 @@ mod tests {
         )
         .unwrap();
 
-        assert!(verify_handshake_response_v2(
-            &initiator,
-            &responder,
-            3,
-            &initiator_nonce,
-            &responder_nonce,
-            &response,
-        ).is_err());
+        assert!(
+            verify_handshake_response_v2(
+                &initiator,
+                &responder,
+                3,
+                &initiator_nonce,
+                &responder_nonce,
+                &response,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -468,14 +446,17 @@ mod tests {
         )
         .unwrap();
 
-        assert!(verify_handshake_response_v2(
-            &initiator,
-            &responder,
-            2,
-            &[0x63; 32],
-            &responder_nonce,
-            &signature,
-        ).is_err());
+        assert!(
+            verify_handshake_response_v2(
+                &initiator,
+                &responder,
+                2,
+                &[0x63; 32],
+                &responder_nonce,
+                &signature,
+            )
+            .is_err()
+        );
     }
 
     #[test]
@@ -527,10 +508,7 @@ mod tests {
             ..context
         };
 
-        assert!(verify_session_offer_v2(
-            &changed_context,
-            &signature,
-        ).is_err());
+        assert!(verify_session_offer_v2(&changed_context, &signature,).is_err());
     }
 
     #[test]
@@ -577,13 +555,16 @@ mod tests {
         )
         .unwrap();
 
-        assert!(verify_handshake_response_v2(
-            &initiator,
-            &other_responder,
-            2,
-            &nonce_a,
-            &nonce_b,
-            &signature,
-        ).is_err());
+        assert!(
+            verify_handshake_response_v2(
+                &initiator,
+                &other_responder,
+                2,
+                &nonce_a,
+                &nonce_b,
+                &signature,
+            )
+            .is_err()
+        );
     }
 }

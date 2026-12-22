@@ -3,9 +3,7 @@
 //! This codec handles complete messages only. Stream framing and transport
 //! boundaries are the responsibility of the transport adapters.
 
-use crate::handshake_v2::{
-    HandshakeFinishV2, HandshakeHelloV2, HandshakeResponseV2,
-};
+use crate::handshake_v2::{HandshakeFinishV2, HandshakeHelloV2, HandshakeResponseV2};
 use crate::identity_statement_v2::IdentityStatementV2;
 use crate::node_id_v2::NodeIdV2;
 use crate::security_session_v2::SecurityMessageV2;
@@ -68,7 +66,9 @@ fn append_identity(
     output: &mut Vec<u8>,
     identity: &IdentityStatementV2,
 ) -> Result<(), WireCodecError> {
-    identity.verify().map_err(|_| WireCodecError::InvalidIdentityStatement)?;
+    identity
+        .verify()
+        .map_err(|_| WireCodecError::InvalidIdentityStatement)?;
     output.extend_from_slice(&identity.to_bytes());
     Ok(())
 }
@@ -83,10 +83,7 @@ fn check_length(actual: usize, expected: usize) -> Result<(), WireCodecError> {
     }
 }
 
-fn take<const N: usize>(
-    input: &[u8],
-    offset: &mut usize,
-) -> Result<[u8; N], WireCodecError> {
+fn take<const N: usize>(input: &[u8], offset: &mut usize) -> Result<[u8; N], WireCodecError> {
     let end = offset.checked_add(N).ok_or(WireCodecError::Truncated)?;
     let bytes = input.get(*offset..end).ok_or(WireCodecError::Truncated)?;
     let result = bytes.try_into().map_err(|_| WireCodecError::Truncated)?;
@@ -94,11 +91,10 @@ fn take<const N: usize>(
     Ok(result)
 }
 
-fn take_identity(
-    input: &[u8],
-    offset: &mut usize,
-) -> Result<IdentityStatementV2, WireCodecError> {
-    let end = offset.checked_add(IDENTITY_LENGTH).ok_or(WireCodecError::Truncated)?;
+fn take_identity(input: &[u8], offset: &mut usize) -> Result<IdentityStatementV2, WireCodecError> {
+    let end = offset
+        .checked_add(IDENTITY_LENGTH)
+        .ok_or(WireCodecError::Truncated)?;
     let bytes = input.get(*offset..end).ok_or(WireCodecError::Truncated)?;
     let identity = IdentityStatementV2::from_bytes(bytes)
         .map_err(|_| WireCodecError::InvalidIdentityStatement)?;
@@ -107,9 +103,7 @@ fn take_identity(
 }
 
 /// Encode one complete V2 security message.
-pub fn encode_security_message_v2(
-    message: &SecurityMessageV2,
-) -> Result<Vec<u8>, WireCodecError> {
+pub fn encode_security_message_v2(message: &SecurityMessageV2) -> Result<Vec<u8>, WireCodecError> {
     let mut output = Vec::with_capacity(MAX_SECURITY_MESSAGE_V2_SIZE);
 
     match message {
@@ -174,9 +168,7 @@ pub fn encode_security_message_v2(
 }
 
 /// Decode one complete V2 security message. Trailing bytes are never ignored.
-pub fn decode_security_message_v2(
-    input: &[u8],
-) -> Result<SecurityMessageV2, WireCodecError> {
+pub fn decode_security_message_v2(input: &[u8]) -> Result<SecurityMessageV2, WireCodecError> {
     if input.len() > MAX_SECURITY_MESSAGE_V2_SIZE {
         return Err(WireCodecError::MessageTooLarge);
     }
@@ -289,7 +281,6 @@ pub fn decode_security_message_v2(
     Ok(message)
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,22 +384,21 @@ mod tests {
 
     #[test]
     fn rejects_unsupported_protocol_version() {
-        let mut encoded =
-            encode_security_message_v2(&messages().remove(2)).unwrap();
+        let mut encoded = encode_security_message_v2(&messages().remove(2)).unwrap();
         encoded[1] = 3;
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::UnsupportedVersion(3))
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::UnsupportedVersion(3))
+        ));
     }
 
     #[test]
     fn rejects_unknown_message_type() {
         assert!(matches!(
-                decode_security_message_v2(&[0, 2, 0x7f]),
-                Err(WireCodecError::UnknownMessageType(0x7f))
-            ));
+            decode_security_message_v2(&[0, 2, 0x7f]),
+            Err(WireCodecError::UnknownMessageType(0x7f))
+        ));
     }
 
     #[test]
@@ -416,53 +406,47 @@ mod tests {
         let encoded = vec![0; MAX_SECURITY_MESSAGE_V2_SIZE + 1];
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::MessageTooLarge)
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::MessageTooLarge)
+        ));
     }
 
     #[test]
     fn rejects_invalid_confirmation_role() {
-        let mut encoded = encode_security_message_v2(
-            &messages().pop().unwrap()
-        ).unwrap();
+        let mut encoded = encode_security_message_v2(&messages().pop().unwrap()).unwrap();
 
         encoded[3 + 2 + 32 + 32] = 0;
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::InvalidField)
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::InvalidField)
+        ));
     }
 
     #[test]
     fn rejects_invalid_confirmation_stage() {
-        let mut encoded = encode_security_message_v2(
-            &messages().pop().unwrap()
-        ).unwrap();
+        let mut encoded = encode_security_message_v2(&messages().pop().unwrap()).unwrap();
 
         encoded[3 + 2 + 32 + 32 + 1] = 4;
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::InvalidField)
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::InvalidField)
+        ));
     }
 
     #[test]
     fn rejects_invalid_embedded_identity_signature() {
-        let mut encoded = encode_security_message_v2(
-            &messages().remove(0)
-        ).unwrap();
+        let mut encoded = encode_security_message_v2(&messages().remove(0)).unwrap();
 
         // Identity statement signature begins after the header and
         // the two-byte inner protocol version, at identity offset 107.
         encoded[3 + 2 + 107] ^= 0x80;
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::InvalidIdentityStatement)
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::InvalidIdentityStatement)
+        ));
     }
 
     #[test]
@@ -481,29 +465,26 @@ mod tests {
 
     #[test]
     fn rejects_internal_version_mismatch_on_decode() {
-        let mut encoded =
-            encode_security_message_v2(&messages().remove(0)).unwrap();
+        let mut encoded = encode_security_message_v2(&messages().remove(0)).unwrap();
 
         encoded[3] = 0;
         encoded[4] = 1;
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::InternalVersionMismatch)
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::InternalVersionMismatch)
+        ));
     }
 
     #[test]
     fn rejects_zero_node_id_in_session_offer() {
-        let mut encoded = encode_security_message_v2(
-            &messages()[3]
-        ).unwrap();
+        let mut encoded = encode_security_message_v2(&messages()[3]).unwrap();
 
         encoded[5..37].fill(0);
 
         assert!(matches!(
-                decode_security_message_v2(&encoded),
-                Err(WireCodecError::InvalidField)
-            ));
+            decode_security_message_v2(&encoded),
+            Err(WireCodecError::InvalidField)
+        ));
     }
 }
