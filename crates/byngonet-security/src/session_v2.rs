@@ -8,23 +8,23 @@
 use std::fmt;
 
 use chacha20poly1305::{
-    aead::{Aead, KeyInit, Payload},
     ChaCha20Poly1305, Nonce,
+    aead::{Aead, KeyInit, Payload},
 };
 
-use aws_lc_rs::hkdf::{Salt, HKDF_SHA256};
+use aws_lc_rs::hkdf::{HKDF_SHA256, Salt};
 use aws_lc_rs::hmac;
 use getrandom::fill;
 use sha2::{Digest, Sha256};
 use x25519_dalek::{PublicKey, StaticSecret};
 use zeroize::{Zeroize, Zeroizing};
 
-use crate::handshake_v2::{HandshakeBindingV2, BYNGONET_PROTOCOL_VERSION_V2};
-use crate::identity_statement_v2::{IdentityStatementV2, IDENTITY_STATEMENT_V2_VERSION};
+use crate::handshake_v2::{BYNGONET_PROTOCOL_VERSION_V2, HandshakeBindingV2};
+use crate::identity_statement_v2::{IDENTITY_STATEMENT_V2_VERSION, IdentityStatementV2};
 use crate::node_id_v2::NodeIdV2;
 use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::protocol_auth_v2::{
-    verify_session_offer_v2, ProtocolAuthV2Error, SessionOfferContextV2,
+    ProtocolAuthV2Error, SessionOfferContextV2, verify_session_offer_v2,
 };
 
 const SESSION_OFFER_NONCE_LENGTH: usize = 32;
@@ -151,9 +151,7 @@ impl fmt::Display for SessionErrorV2 {
             Self::ApplicationSessionFailed => {
                 f.write_str("V2 application session has permanently failed")
             }
-            Self::ApplicationSessionClosed => {
-                f.write_str("V2 application session is closed")
-            }
+            Self::ApplicationSessionClosed => f.write_str("V2 application session is closed"),
             Self::ApplicationSequenceMismatch => {
                 f.write_str("V2 application message sequence is replayed or out of order")
             }
@@ -771,9 +769,7 @@ impl KeyConfirmationStateV2 {
     ///
     /// This is crate-private. No application session can be constructed
     /// through this path before the three-message confirmation completes.
-    pub(crate) fn into_application_session(
-        self,
-    ) -> Result<ApplicationSessionV2, SessionErrorV2> {
+    pub(crate) fn into_application_session(self) -> Result<ApplicationSessionV2, SessionErrorV2> {
         if self.phase != ConfirmationPhaseV2::Confirmed {
             return Err(SessionErrorV2::InvalidConfirmationState);
         }
@@ -850,9 +846,7 @@ impl KeyConfirmationStateV2 {
     }
 }
 
-
-const APPLICATION_MESSAGE_DOMAIN_V2: &[u8] =
-    b"SORABBYNGO-BYNGONET-V2-APPLICATION-MESSAGE";
+const APPLICATION_MESSAGE_DOMAIN_V2: &[u8] = b"SORABBYNGO-BYNGONET-V2-APPLICATION-MESSAGE";
 
 /// Public transport representation of an encrypted V2 application message.
 ///
@@ -898,9 +892,7 @@ pub(crate) struct ApplicationSessionV2 {
 
 impl ApplicationSessionV2 {
     /// The only constructor consumes mutually confirmed key material.
-    fn from_confirmed(
-        confirmation: KeyConfirmationStateV2,
-    ) -> Result<Self, SessionErrorV2> {
+    fn from_confirmed(confirmation: KeyConfirmationStateV2) -> Result<Self, SessionErrorV2> {
         if confirmation.phase != ConfirmationPhaseV2::Confirmed {
             return Err(SessionErrorV2::InvalidConfirmationState);
         }
@@ -921,21 +913,20 @@ impl ApplicationSessionV2 {
             phase: _,
         } = confirmation;
 
-        let (send_key, receive_key, send_nonce_prefix, receive_nonce_prefix) =
-            match role {
-                SessionRoleV2::Initiator => (
-                    application_i2r,
-                    application_r2i,
-                    nonce_prefix_i2r,
-                    nonce_prefix_r2i,
-                ),
-                SessionRoleV2::Responder => (
-                    application_r2i,
-                    application_i2r,
-                    nonce_prefix_r2i,
-                    nonce_prefix_i2r,
-                ),
-            };
+        let (send_key, receive_key, send_nonce_prefix, receive_nonce_prefix) = match role {
+            SessionRoleV2::Initiator => (
+                application_i2r,
+                application_r2i,
+                nonce_prefix_i2r,
+                nonce_prefix_r2i,
+            ),
+            SessionRoleV2::Responder => (
+                application_r2i,
+                application_i2r,
+                nonce_prefix_r2i,
+                nonce_prefix_i2r,
+            ),
+        };
 
         Ok(Self {
             role,
@@ -1056,8 +1047,7 @@ impl ApplicationSessionV2 {
             return self.fail(SessionErrorV2::ApplicationSequenceMismatch);
         }
 
-        let nonce_bytes =
-            make_application_nonce(&self.receive_nonce_prefix, message.sequence);
+        let nonce_bytes = make_application_nonce(&self.receive_nonce_prefix, message.sequence);
 
         let aad = application_message_aad(
             message.version,
@@ -1107,12 +1097,8 @@ impl ApplicationSessionV2 {
     fn ensure_active(&self) -> Result<(), SessionErrorV2> {
         match self.phase {
             ApplicationSessionPhaseV2::Active => Ok(()),
-            ApplicationSessionPhaseV2::Failed => {
-                Err(SessionErrorV2::ApplicationSessionFailed)
-            }
-            ApplicationSessionPhaseV2::Closed => {
-                Err(SessionErrorV2::ApplicationSessionClosed)
-            }
+            ApplicationSessionPhaseV2::Failed => Err(SessionErrorV2::ApplicationSessionFailed),
+            ApplicationSessionPhaseV2::Closed => Err(SessionErrorV2::ApplicationSessionClosed),
         }
     }
 

@@ -17,16 +17,14 @@ use std::collections::VecDeque;
 use std::fmt;
 
 use crate::handshake_v2::{
-    HandshakeFinishV2, HandshakeHelloV2, HandshakeInitiatorV2,
+    BYNGONET_PROTOCOL_VERSION_V2, HandshakeFinishV2, HandshakeHelloV2, HandshakeInitiatorV2,
     HandshakeResponderV2, HandshakeResponseV2, HandshakeV2Error,
-    BYNGONET_PROTOCOL_VERSION_V2,
 };
 use crate::identity_statement_v2::IdentityStatementV2;
 use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::session_v2::{
-    ApplicationMessageV2, ApplicationSessionV2, ConfirmationStageV2,
-    KeyConfirmationMessageV2, KeyConfirmationStateV2, SessionErrorV2,
-    SessionHandshakeV2, SessionOfferV2, SessionRoleV2,
+    ApplicationMessageV2, ApplicationSessionV2, ConfirmationStageV2, KeyConfirmationMessageV2,
+    KeyConfirmationStateV2, SessionErrorV2, SessionHandshakeV2, SessionOfferV2, SessionRoleV2,
 };
 
 /// A protocol message that the transport must encode and submit unchanged.
@@ -152,11 +150,8 @@ impl<'a> SecuritySessionV2<'a> {
         identity: &'a PersistentIdentityV2,
         expected_peer: IdentityStatementV2,
     ) -> Result<Self, SecuritySessionErrorV2> {
-        let (handshake, hello) = HandshakeInitiatorV2::start(
-            identity,
-            expected_peer,
-            BYNGONET_PROTOCOL_VERSION_V2,
-        )?;
+        let (handshake, hello) =
+            HandshakeInitiatorV2::start(identity, expected_peer, BYNGONET_PROTOCOL_VERSION_V2)?;
 
         let mut outbound = VecDeque::new();
         outbound.push_back(SecurityMessageV2::HandshakeHello(hello));
@@ -206,10 +201,11 @@ impl<'a> SecuritySessionV2<'a> {
 
         let result = (|| -> Result<ProtocolStateV2, SecuritySessionErrorV2> {
             match (state, message) {
-                (ProtocolStateV2::InitiatorHandshake(handshake),
-                 SecurityMessageV2::HandshakeResponse(response)) => {
-                    let (finish, binding) =
-                        handshake.verify_response(self.identity, response)?;
+                (
+                    ProtocolStateV2::InitiatorHandshake(handshake),
+                    SecurityMessageV2::HandshakeResponse(response),
+                ) => {
+                    let (finish, binding) = handshake.verify_response(self.identity, response)?;
 
                     let (session, offer) = SessionHandshakeV2::start(self.identity, binding)?;
 
@@ -222,8 +218,10 @@ impl<'a> SecuritySessionV2<'a> {
                     Ok(ProtocolStateV2::SessionNegotiation(session))
                 }
 
-                (ProtocolStateV2::ResponderHandshake(handshake),
-                 SecurityMessageV2::HandshakeFinish(finish)) => {
+                (
+                    ProtocolStateV2::ResponderHandshake(handshake),
+                    SecurityMessageV2::HandshakeFinish(finish),
+                ) => {
                     let binding = handshake.verify_finish(finish)?;
                     let (session, offer) = SessionHandshakeV2::start(self.identity, binding)?;
 
@@ -233,8 +231,10 @@ impl<'a> SecuritySessionV2<'a> {
                     Ok(ProtocolStateV2::SessionNegotiation(session))
                 }
 
-                (ProtocolStateV2::SessionNegotiation(mut session),
-                 SecurityMessageV2::SessionOffer(offer)) => {
+                (
+                    ProtocolStateV2::SessionNegotiation(mut session),
+                    SecurityMessageV2::SessionOffer(offer),
+                ) => {
                     session.accept_peer_offer(offer)?;
 
                     let role = session.role();
@@ -250,51 +250,44 @@ impl<'a> SecuritySessionV2<'a> {
                     Ok(ProtocolStateV2::KeyConfirmation(confirmation))
                 }
 
-                (ProtocolStateV2::KeyConfirmation(mut confirmation),
-                 SecurityMessageV2::KeyConfirmation(message)) => {
-                    match (confirmation_role(&confirmation), message.stage) {
-                        (SessionRoleV2::Responder, ConfirmationStageV2::InitiatorStage1) => {
-                            let stage2 =
-                                confirmation.process_responder_stage1(&message)?;
-                            self.outbound
-                                .push_back(SecurityMessageV2::KeyConfirmation(stage2));
+                (
+                    ProtocolStateV2::KeyConfirmation(mut confirmation),
+                    SecurityMessageV2::KeyConfirmation(message),
+                ) => match (confirmation_role(&confirmation), message.stage) {
+                    (SessionRoleV2::Responder, ConfirmationStageV2::InitiatorStage1) => {
+                        let stage2 = confirmation.process_responder_stage1(&message)?;
+                        self.outbound
+                            .push_back(SecurityMessageV2::KeyConfirmation(stage2));
 
-                            Ok(ProtocolStateV2::KeyConfirmation(confirmation))
-                        }
-
-                        (SessionRoleV2::Initiator, ConfirmationStageV2::ResponderStage2) => {
-                            let stage3 =
-                                confirmation.process_initiator_stage2(&message)?;
-                            self.outbound
-                                .push_back(SecurityMessageV2::KeyConfirmation(stage3));
-
-                            Ok(ProtocolStateV2::KeyConfirmation(confirmation))
-                        }
-
-                        (SessionRoleV2::Responder, ConfirmationStageV2::InitiatorStage3) => {
-                            confirmation.process_responder_stage3(&message)?;
-                            let application = confirmation.into_application_session()?;
-                            Ok(ProtocolStateV2::Active(application))
-                        }
-
-                        _ => Err(SecuritySessionErrorV2::InvalidMessage),
+                        Ok(ProtocolStateV2::KeyConfirmation(confirmation))
                     }
-                }
 
-                (ProtocolStateV2::Active(mut application),
-                 other_message) => {
+                    (SessionRoleV2::Initiator, ConfirmationStageV2::ResponderStage2) => {
+                        let stage3 = confirmation.process_initiator_stage2(&message)?;
+                        self.outbound
+                            .push_back(SecurityMessageV2::KeyConfirmation(stage3));
+
+                        Ok(ProtocolStateV2::KeyConfirmation(confirmation))
+                    }
+
+                    (SessionRoleV2::Responder, ConfirmationStageV2::InitiatorStage3) => {
+                        confirmation.process_responder_stage3(&message)?;
+                        let application = confirmation.into_application_session()?;
+                        Ok(ProtocolStateV2::Active(application))
+                    }
+
+                    _ => Err(SecuritySessionErrorV2::InvalidMessage),
+                },
+
+                (ProtocolStateV2::Active(mut application), other_message) => {
                     application.close();
                     let _ = other_message;
                     Err(SecuritySessionErrorV2::InvalidMessage)
                 }
 
-                (ProtocolStateV2::Failed, _) => {
-                    Err(SecuritySessionErrorV2::InvalidState)
-                }
+                (ProtocolStateV2::Failed, _) => Err(SecuritySessionErrorV2::InvalidState),
 
-                (ProtocolStateV2::Closed, _) => {
-                    Err(SecuritySessionErrorV2::InvalidState)
-                }
+                (ProtocolStateV2::Closed, _) => Err(SecuritySessionErrorV2::InvalidState),
 
                 (previous_state, _) => {
                     drop(previous_state);
@@ -320,9 +313,7 @@ impl<'a> SecuritySessionV2<'a> {
     /// Consume the returned value with `into_parts`, submit the message
     /// unchanged and in order, then report the result using its token.
     /// Only one message may be outstanding at a time.
-    pub fn take_outbound(
-        &mut self,
-    ) -> Result<Option<OutboundMessageV2>, SecuritySessionErrorV2> {
+    pub fn take_outbound(&mut self) -> Result<Option<OutboundMessageV2>, SecuritySessionErrorV2> {
         if self.pending_submission.is_some() {
             self.fail();
             return Err(SecuritySessionErrorV2::OutboundSubmissionNotReady);
@@ -441,13 +432,12 @@ impl<'a> SecuritySessionV2<'a> {
         message_type: u16,
         plaintext: &[u8],
     ) -> Result<ApplicationMessageV2, SecuritySessionErrorV2> {
-        let result: Result<ApplicationMessageV2, SecuritySessionErrorV2> =
-            match &mut self.state {
-                ProtocolStateV2::Active(application) => {
-                    application.encrypt(message_type, plaintext).map_err(Into::into)
-                }
-                _ => return Err(SecuritySessionErrorV2::SessionNotActive),
-            };
+        let result: Result<ApplicationMessageV2, SecuritySessionErrorV2> = match &mut self.state {
+            ProtocolStateV2::Active(application) => application
+                .encrypt(message_type, plaintext)
+                .map_err(Into::into),
+            _ => return Err(SecuritySessionErrorV2::SessionNotActive),
+        };
 
         if result.is_err() {
             self.fail();
@@ -462,9 +452,9 @@ impl<'a> SecuritySessionV2<'a> {
         message: &ApplicationMessageV2,
     ) -> Result<(u16, Vec<u8>), SecuritySessionErrorV2> {
         let result = match &mut self.state {
-            ProtocolStateV2::Active(application) => {
-                application.decrypt(message).map_err(SecuritySessionErrorV2::from)
-            }
+            ProtocolStateV2::Active(application) => application
+                .decrypt(message)
+                .map_err(SecuritySessionErrorV2::from),
             _ => return Err(SecuritySessionErrorV2::SessionNotActive),
         };
 
@@ -478,16 +468,11 @@ impl<'a> SecuritySessionV2<'a> {
     /// Report the current lifecycle state without exposing internal state.
     pub fn state(&self) -> SecuritySessionStateV2 {
         match &self.state {
-            ProtocolStateV2::InitiatorHandshake(_)
-            | ProtocolStateV2::ResponderHandshake(_) => {
+            ProtocolStateV2::InitiatorHandshake(_) | ProtocolStateV2::ResponderHandshake(_) => {
                 SecuritySessionStateV2::Handshake
             }
-            ProtocolStateV2::SessionNegotiation(_) => {
-                SecuritySessionStateV2::SessionNegotiation
-            }
-            ProtocolStateV2::KeyConfirmation(_) => {
-                SecuritySessionStateV2::KeyConfirmation
-            }
+            ProtocolStateV2::SessionNegotiation(_) => SecuritySessionStateV2::SessionNegotiation,
+            ProtocolStateV2::KeyConfirmation(_) => SecuritySessionStateV2::KeyConfirmation,
             ProtocolStateV2::Active(_) => SecuritySessionStateV2::Active,
             ProtocolStateV2::Failed => SecuritySessionStateV2::Failed,
             ProtocolStateV2::Closed => SecuritySessionStateV2::Closed,
@@ -528,12 +513,9 @@ impl Drop for SecuritySessionV2<'_> {
 
 // Keep role inspection inside this module. The confirmation state itself
 // intentionally exposes no public role or key-material accessor.
-fn confirmation_role(
-    confirmation: &KeyConfirmationStateV2,
-) -> SessionRoleV2 {
+fn confirmation_role(confirmation: &KeyConfirmationStateV2) -> SessionRoleV2 {
     confirmation.role()
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -544,9 +526,7 @@ mod tests {
         PersistentIdentityV2::generate(1_800_000_000_000).unwrap()
     }
 
-    fn take_confirmed(
-        session: &mut SecuritySessionV2<'_>,
-    ) -> SecurityMessageV2 {
+    fn take_confirmed(session: &mut SecuritySessionV2<'_>) -> SecurityMessageV2 {
         let outbound = session.take_outbound().unwrap().unwrap();
         let (token, message) = outbound.into_parts();
         session.confirm_outbound_submission(token).unwrap();
@@ -605,8 +585,7 @@ mod tests {
         let encrypted = initiator
             .encrypt_application_message(7, b"facade test payload")
             .unwrap();
-        let (message_type, plaintext) =
-            responder.decrypt_application_message(&encrypted).unwrap();
+        let (message_type, plaintext) = responder.decrypt_application_message(&encrypted).unwrap();
 
         assert_eq!(message_type, 7);
         assert_eq!(plaintext, b"facade test payload");
@@ -617,11 +596,8 @@ mod tests {
         let peer = identity();
         let local = identity();
 
-        let mut session = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut session =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         let outbound = session.take_outbound().unwrap().unwrap();
         let (token, _message) = outbound.into_parts();
@@ -641,18 +617,13 @@ mod tests {
         let peer = identity();
         let local = identity();
 
-        let mut session = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut session =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         let outbound = session.take_outbound().unwrap().unwrap();
         let (_real_token, _message) = outbound.into_parts();
 
-        let result = session.confirm_outbound_submission(
-            OutboundSubmissionTokenV2 { id: 99 },
-        );
+        let result = session.confirm_outbound_submission(OutboundSubmissionTokenV2 { id: 99 });
 
         assert!(matches!(
             result,
@@ -665,11 +636,8 @@ mod tests {
         let local = identity();
         let peer = identity();
 
-        let mut session = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut session =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         session.take_outbound().unwrap().unwrap().into_parts().1
     }
@@ -679,11 +647,8 @@ mod tests {
         let local = identity();
         let peer = identity();
 
-        let mut session = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut session =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         let result = session.accept_message(fresh_hello_message());
 
@@ -776,11 +741,8 @@ mod tests {
         let local = identity();
         let peer = identity();
 
-        let mut session = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut session =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         let result = session.encrypt_application_message(1, b"early payload");
 
@@ -798,11 +760,8 @@ mod tests {
         let local = identity();
         let peer = identity();
 
-        let mut failed = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut failed =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         let first = failed.accept_message(fresh_hello_message());
         assert!(matches!(
@@ -818,11 +777,8 @@ mod tests {
         ));
         assert_eq!(failed.state(), SecuritySessionStateV2::Failed);
 
-        let mut closed = SecuritySessionV2::start_initiator(
-            &local,
-            peer.statement().clone(),
-        )
-        .unwrap();
+        let mut closed =
+            SecuritySessionV2::start_initiator(&local, peer.statement().clone()).unwrap();
 
         closed.close();
         assert_eq!(closed.state(), SecuritySessionStateV2::Closed);
@@ -834,5 +790,4 @@ mod tests {
         ));
         assert_eq!(closed.state(), SecuritySessionStateV2::Failed);
     }
-
 }
