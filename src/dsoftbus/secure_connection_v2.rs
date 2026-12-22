@@ -408,9 +408,16 @@ impl<'a> SecureConnectionManager<'a> {
         })();
 
         if result.is_err() {
-            if let Some(managed) = self.connections.get_mut(&connection_id) {
+            let should_close = if let Some(managed) = self.connections.get_mut(&connection_id) {
                 managed.quarantined = true;
                 managed.session.close();
+                true
+            } else {
+                false
+            };
+
+            if should_close && self.coordinator.close_connection(connection_id).is_ok() {
+                self.connections.remove(&connection_id);
             }
         }
 
@@ -1184,6 +1191,7 @@ mod tests {
             .unwrap();
 
         control.send_failures.set(1);
+        control.close_failures.set(1);
 
         let result = manager.drive_handshake_step(id, Instant::now() + Duration::from_secs(5));
 
@@ -1197,11 +1205,11 @@ mod tests {
             Some(SecuritySessionStateV2::Closed)
         );
         assert_eq!(manager.connection_count(), 1);
-        assert_eq!(control.close_calls.get(), 0);
+        assert_eq!(control.close_calls.get(), 1);
 
         manager.retry_quarantined_close(id).unwrap();
 
-        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(control.close_calls.get(), 2);
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.connection_state(id), None);
     }
@@ -1233,31 +1241,11 @@ mod tests {
         let result = manager.drive_handshake_step(id, Instant::now() + Duration::from_secs(5));
 
         assert!(result.is_err());
-        assert_eq!(
-            manager.connection_state(id),
-            Some(ManagedConnectionStateV2::Quarantined)
-        );
-        assert_eq!(
-            manager.security_session_state(id),
-            Some(SecuritySessionStateV2::Closed)
-        );
-        assert_eq!(manager.connection_count(), 1);
-        assert_eq!(control.close_calls.get(), 0);
-        assert_eq!(control.receive_calls.get(), 2);
-
-        let retry = manager.drive_handshake_step(id, Instant::now() + Duration::from_secs(5));
-        assert!(matches!(
-            retry,
-            Err(SecureConnectionManagerError::ConnectionQuarantined(retry_id))
-                if retry_id == id
-        ));
-        assert_eq!(control.receive_calls.get(), 2);
-
-        manager.retry_quarantined_close(id).unwrap();
-
-        assert_eq!(control.close_calls.get(), 1);
         assert_eq!(manager.connection_count(), 0);
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(control.receive_calls.get(), 2);
         assert_eq!(manager.connection_state(id), None);
+        assert_eq!(manager.security_session_state(id), None);
     }
 
     #[test]
