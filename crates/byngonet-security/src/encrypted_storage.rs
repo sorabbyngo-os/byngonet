@@ -439,10 +439,8 @@ mod tests {
         let key = test_key();
         let plaintext = b"identity migration journal plaintext";
 
-        let envelope =
-            encrypt(&key, StoragePurpose::IdentityMigrationJournal, plaintext).unwrap();
-        let restored =
-            decrypt(&key, StoragePurpose::IdentityMigrationJournal, &envelope).unwrap();
+        let envelope = encrypt(&key, StoragePurpose::IdentityMigrationJournal, plaintext).unwrap();
+        let restored = decrypt(&key, StoragePurpose::IdentityMigrationJournal, &envelope).unwrap();
 
         assert_eq!(&restored[..], plaintext);
     }

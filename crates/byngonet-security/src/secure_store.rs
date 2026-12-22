@@ -731,10 +731,8 @@ impl SecureIdentityStore {
 
         let journal = self.load_validated_migration_journal(mapping)?;
 
-        let marker_bytes = self.read_encrypted_artifact(
-            ACTIVE_IDENTITY_FILE,
-            StoragePurpose::ActiveIdentityMarker,
-        )?;
+        let marker_bytes = self
+            .read_encrypted_artifact(ACTIVE_IDENTITY_FILE, StoragePurpose::ActiveIdentityMarker)?;
         let marker = ActiveIdentityMarker::decode(&marker_bytes, mapping)
             .map_err(|_| SecureStoreError::InvalidActiveIdentityMarker)?;
 
@@ -924,12 +922,10 @@ impl SecureIdentityStore {
         mapping: &CountryMapping,
     ) -> Result<ActiveIdentity, SecureStoreError> {
         match self.identity_artifact_configuration()? {
-            IdentityArtifactConfiguration::Empty => Err(SecureStoreError::Io(
-                std::io::Error::new(
-                    std::io::ErrorKind::NotFound,
-                    "identity record not found",
-                ),
-            )),
+            IdentityArtifactConfiguration::Empty => Err(SecureStoreError::Io(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "identity record not found",
+            ))),
 
             IdentityArtifactConfiguration::V1Active => self
                 .load_identity_without_recovery(mapping)
@@ -1002,13 +998,9 @@ impl SecureIdentityStore {
         let (v2_identity, proof) = migration.into_parts();
         let v2_record = v2_identity.to_record_bytes();
 
-        let journal = MigrationJournal::encode(
-            &v1_statement,
-            v2_identity.statement(),
-            &proof,
-            &v2_record,
-        )
-        .map_err(|_| SecureStoreError::InvalidMigrationJournal)?;
+        let journal =
+            MigrationJournal::encode(&v1_statement, v2_identity.statement(), &proof, &v2_record)
+                .map_err(|_| SecureStoreError::InvalidMigrationJournal)?;
 
         self.publish_encrypted_artifact(
             MIGRATION_JOURNAL_FILE,
@@ -1611,11 +1603,7 @@ mod tests {
             .expect("publish active V2 migration journal");
 
         store
-            .publish_encrypted_artifact(
-                IDENTITY_V2_FILE,
-                StoragePurpose::IdentityV2,
-                &v2_record,
-            )
+            .publish_encrypted_artifact(IDENTITY_V2_FILE, StoragePurpose::IdentityV2, &v2_record)
             .expect("publish active V2 identity record");
 
         let (reloaded_v2, reloaded_record) = store
@@ -2473,11 +2461,9 @@ mod tests {
     fn load_active_returns_v1_identity() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
 
@@ -2497,11 +2483,9 @@ mod tests {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
         let original_v1_statement = identity.statement().clone();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
 
@@ -2536,11 +2520,9 @@ mod tests {
     fn migrate_to_v2_is_idempotent_after_activation() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
 
@@ -2552,10 +2534,7 @@ mod tests {
             .read_encrypted_artifact(IDENTITY_V2_FILE, StoragePurpose::IdentityV2)
             .unwrap();
         let original_active_marker = store
-            .read_encrypted_artifact(
-                ACTIVE_IDENTITY_FILE,
-                StoragePurpose::ActiveIdentityMarker,
-            )
+            .read_encrypted_artifact(ACTIVE_IDENTITY_FILE, StoragePurpose::ActiveIdentityMarker)
             .unwrap();
 
         store
@@ -2566,10 +2545,7 @@ mod tests {
             .read_encrypted_artifact(IDENTITY_V2_FILE, StoragePurpose::IdentityV2)
             .unwrap();
         let repeated_active_marker = store
-            .read_encrypted_artifact(
-                ACTIVE_IDENTITY_FILE,
-                StoragePurpose::ActiveIdentityMarker,
-            )
+            .read_encrypted_artifact(ACTIVE_IDENTITY_FILE, StoragePurpose::ActiveIdentityMarker)
             .unwrap();
 
         assert_eq!(repeated_v2_record.as_slice(), original_v2_record.as_slice());
@@ -2588,11 +2564,9 @@ mod tests {
     fn load_active_recovers_pending_migration() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
         install_test_migration_journal(&store, &mapping);
@@ -2621,22 +2595,25 @@ mod tests {
     fn load_active_returns_validated_v2_identity() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
         install_test_active_v2_identity(&store, &mapping, false);
 
         let active = store.load_active(&mapping).unwrap();
-        let v2 = active.as_v2().expect("active V2 identity must be accessible");
+        let v2 = active
+            .as_v2()
+            .expect("active V2 identity must be accessible");
 
         store
             .validate_active_v2_identity(&mapping)
             .expect("active V2 identity must validate");
-        assert!(v2.statement().verify().is_ok(), "active V2 statement must verify");
+        assert!(
+            v2.statement().verify().is_ok(),
+            "active V2 statement must verify"
+        );
 
         match active {
             ActiveIdentity::V2(_) => {}
@@ -2650,11 +2627,9 @@ mod tests {
     fn load_active_cleans_up_completed_v2_migration_journal() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
         install_test_active_v2_identity(&store, &mapping, true);
@@ -2681,11 +2656,9 @@ mod tests {
     fn load_active_rejects_corrupt_migration_journal_without_fallback() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
         install_test_migration_journal(&store, &mapping);
@@ -2717,11 +2690,9 @@ mod tests {
     fn load_active_rejects_corrupt_v2_record_without_v1_fallback() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
         install_test_active_v2_identity(&store, &mapping, false);
@@ -2760,11 +2731,9 @@ mod tests {
     fn load_active_rejects_corrupt_active_marker_without_v1_fallback() {
         let directory = TestDirectory::new();
         let (mapping, identity) = fixture();
-        let store = SecureIdentityStore::open(
-            directory.path(),
-            Arc::new(TestKeyProvider::default()),
-        )
-        .unwrap();
+        let store =
+            SecureIdentityStore::open(directory.path(), Arc::new(TestKeyProvider::default()))
+                .unwrap();
 
         store.create_new(&identity).unwrap();
         install_test_active_v2_identity(&store, &mapping, false);
@@ -3202,7 +3171,6 @@ mod tests {
         assert!(directory.path().join(MIGRATION_JOURNAL_FILE).exists());
         assert!(!directory.path().join(JOURNAL_FILE).exists());
     }
-
 
     #[test]
     fn load_refuses_to_bypass_active_v2_identity() {
