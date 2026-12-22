@@ -46,6 +46,7 @@ pub enum SecureConnectionManagerError {
     PeerNotPaired(NodeIdV2),
     InvalidInboundHandshakeMessage,
     ConnectionNotManaged(ConnectionId),
+    ConnectionQuarantined(ConnectionId),
     ConnectionNotQuarantined(ConnectionId),
 }
 
@@ -67,6 +68,12 @@ impl fmt::Display for SecureConnectionManagerError {
             }
             Self::ConnectionNotManaged(id) => {
                 write!(f, "connection {id:?} is not managed by this manager")
+            }
+            Self::ConnectionQuarantined(id) => {
+                write!(
+                    f,
+                    "connection {id:?} is quarantined and cannot continue its handshake"
+                )
             }
             Self::ConnectionNotQuarantined(id) => {
                 write!(
@@ -320,6 +327,17 @@ impl<'a> SecureConnectionManager<'a> {
         connection_id: ConnectionId,
         deadline: Instant,
     ) -> Result<SecuritySessionStateV2, SecureConnectionManagerError> {
+        if self.quarantined_inbound.contains(&connection_id)
+            || self
+                .connections
+                .get(&connection_id)
+                .is_some_and(|managed| managed.quarantined)
+        {
+            return Err(SecureConnectionManagerError::ConnectionQuarantined(
+                connection_id,
+            ));
+        }
+
         let result = (|| {
             loop {
                 let outbound = self
@@ -625,6 +643,7 @@ mod tests {
     struct InboundTransportControl {
         send_failures: Rc<Cell<usize>>,
         receive_failures: Rc<Cell<usize>>,
+        receive_calls: Rc<Cell<usize>>,
         close_failures: Rc<Cell<usize>>,
         close_calls: Rc<Cell<usize>>,
     }
@@ -663,6 +682,9 @@ mod tests {
             buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
             _deadline: Instant,
         ) -> Result<usize, TransportError> {
+            self.control
+                .receive_calls
+                .set(self.control.receive_calls.get() + 1);
             let remaining = self.control.receive_failures.get();
             if remaining > 0 {
                 self.control.receive_failures.set(remaining - 1);
@@ -1121,6 +1143,16 @@ mod tests {
             Some(ManagedConnectionStateV2::Quarantined)
         );
         assert_eq!(manager.security_session_state(retained_id), None);
+        assert_eq!(control.receive_calls.get(), 1);
+
+        let retry =
+            manager.drive_handshake_step(retained_id, Instant::now() + Duration::from_secs(5));
+        assert!(matches!(
+            retry,
+            Err(SecureConnectionManagerError::ConnectionQuarantined(id))
+                if id == retained_id
+        ));
+        assert_eq!(control.receive_calls.get(), 1);
 
         manager.retry_quarantined_close(retained_id).unwrap();
 
@@ -1211,6 +1243,15 @@ mod tests {
         );
         assert_eq!(manager.connection_count(), 1);
         assert_eq!(control.close_calls.get(), 0);
+        assert_eq!(control.receive_calls.get(), 2);
+
+        let retry = manager.drive_handshake_step(id, Instant::now() + Duration::from_secs(5));
+        assert!(matches!(
+            retry,
+            Err(SecureConnectionManagerError::ConnectionQuarantined(retry_id))
+                if retry_id == id
+        ));
+        assert_eq!(control.receive_calls.get(), 2);
 
         manager.retry_quarantined_close(id).unwrap();
 
