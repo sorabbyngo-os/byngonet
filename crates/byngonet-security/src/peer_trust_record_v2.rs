@@ -7,13 +7,10 @@
 use std::fmt;
 
 use crate::cryptography::KeyId;
-use crate::identity_statement_v2::{
-    IDENTITY_STATEMENT_V2_LENGTH, IdentityStatementV2,
-};
+use crate::identity_statement_v2::{IDENTITY_STATEMENT_V2_LENGTH, IdentityStatementV2};
 use crate::node_id_v2::NodeIdV2;
 
-const PEER_TRUST_RECORD_DOMAIN: &[u8] =
-    b"SORABBYNGO-BYNGONET-PEER-TRUST-RECORD-V2";
+const PEER_TRUST_RECORD_DOMAIN: &[u8] = b"SORABBYNGO-BYNGONET-PEER-TRUST-RECORD-V2";
 
 const PEER_TRUST_RECORD_VERSION: u16 = 1;
 const STATE_PAIRED: u8 = 1;
@@ -38,8 +35,7 @@ const REVOKED_AT_OFFSET: usize = APPROVED_AT_OFFSET + TIMESTAMP_LENGTH;
 const STATEMENT_OFFSET: usize = REVOKED_AT_OFFSET + TIMESTAMP_LENGTH;
 
 /// Exact canonical serialized length of a peer-trust record.
-pub const PEER_TRUST_RECORD_V2_LENGTH: usize =
-    STATEMENT_OFFSET + IDENTITY_STATEMENT_V2_LENGTH;
+pub const PEER_TRUST_RECORD_V2_LENGTH: usize = STATEMENT_OFFSET + IDENTITY_STATEMENT_V2_LENGTH;
 
 /// Persistent authorization state for a peer identity.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -68,15 +64,11 @@ impl fmt::Display for PeerTrustRecordV2Error {
             Self::InvalidDomain => "peer-trust record domain is invalid",
             Self::UnsupportedVersion => "peer-trust record version is unsupported",
             Self::InvalidState => "peer-trust record state is invalid",
-            Self::InvalidIdentityStatement => {
-                "peer-trust identity statement is invalid"
-            }
+            Self::InvalidIdentityStatement => "peer-trust identity statement is invalid",
             Self::IdentityBindingMismatch => {
                 "peer-trust identity fields do not match the signed statement"
             }
-            Self::InvalidTimestamps => {
-                "peer-trust record timestamps are inconsistent"
-            }
+            Self::InvalidTimestamps => "peer-trust record timestamps are inconsistent",
         };
 
         f.write_str(message)
@@ -129,10 +121,7 @@ impl PeerTrustRecordV2 {
 
     /// Return a revoked version while preserving the original approval
     /// evidence and approval timestamp.
-    pub(crate) fn revoked(
-        &self,
-        revoked_at_unix_ms: u64,
-    ) -> Result<Self, PeerTrustRecordV2Error> {
+    pub(crate) fn revoked(&self, revoked_at_unix_ms: u64) -> Result<Self, PeerTrustRecordV2Error> {
         if self.state != PeerTrustStateV2::Paired {
             return Err(PeerTrustRecordV2Error::InvalidState);
         }
@@ -149,16 +138,11 @@ impl PeerTrustRecordV2 {
             return Err(PeerTrustRecordV2Error::InvalidLength);
         }
 
-        if input.get(..PEER_TRUST_RECORD_DOMAIN.len())
-            != Some(PEER_TRUST_RECORD_DOMAIN)
-        {
+        if input.get(..PEER_TRUST_RECORD_DOMAIN.len()) != Some(PEER_TRUST_RECORD_DOMAIN) {
             return Err(PeerTrustRecordV2Error::InvalidDomain);
         }
 
-        let version = u16::from_be_bytes([
-            input[VERSION_OFFSET],
-            input[VERSION_OFFSET + 1],
-        ]);
+        let version = u16::from_be_bytes([input[VERSION_OFFSET], input[VERSION_OFFSET + 1]]);
 
         if version != PEER_TRUST_RECORD_VERSION {
             return Err(PeerTrustRecordV2Error::UnsupportedVersion);
@@ -171,27 +155,18 @@ impl PeerTrustRecordV2 {
         };
 
         let mut node_id_bytes = [0u8; NODE_ID_LENGTH];
-        node_id_bytes.copy_from_slice(
-            &input[NODE_ID_OFFSET..KEY_ID_OFFSET],
-        );
+        node_id_bytes.copy_from_slice(&input[NODE_ID_OFFSET..KEY_ID_OFFSET]);
         let node_id = NodeIdV2::from_bytes(node_id_bytes)
             .map_err(|_| PeerTrustRecordV2Error::IdentityBindingMismatch)?;
 
         let mut key_id_bytes = [0u8; KEY_ID_LENGTH];
-        key_id_bytes.copy_from_slice(
-            &input[KEY_ID_OFFSET..PUBLIC_KEY_OFFSET],
-        );
+        key_id_bytes.copy_from_slice(&input[KEY_ID_OFFSET..PUBLIC_KEY_OFFSET]);
         let key_id = KeyId::from_bytes(key_id_bytes);
 
         let mut public_key = [0u8; PUBLIC_KEY_LENGTH];
-        public_key.copy_from_slice(
-            &input[PUBLIC_KEY_OFFSET..ALGORITHM_OFFSET],
-        );
+        public_key.copy_from_slice(&input[PUBLIC_KEY_OFFSET..ALGORITHM_OFFSET]);
 
-        let algorithm = u16::from_be_bytes([
-            input[ALGORITHM_OFFSET],
-            input[ALGORITHM_OFFSET + 1],
-        ]);
+        let algorithm = u16::from_be_bytes([input[ALGORITHM_OFFSET], input[ALGORITHM_OFFSET + 1]]);
 
         let approved_at_unix_ms = u64::from_be_bytes(
             input[APPROVED_AT_OFFSET..REVOKED_AT_OFFSET]
@@ -215,9 +190,8 @@ impl PeerTrustRecordV2 {
             _ => {}
         }
 
-        let approval_statement =
-            IdentityStatementV2::from_bytes(&input[STATEMENT_OFFSET..])
-                .map_err(|_| PeerTrustRecordV2Error::InvalidIdentityStatement)?;
+        let approval_statement = IdentityStatementV2::from_bytes(&input[STATEMENT_OFFSET..])
+            .map_err(|_| PeerTrustRecordV2Error::InvalidIdentityStatement)?;
 
         if node_id != *approval_statement.node_id()
             || key_id != approval_statement.key_id()
@@ -243,25 +217,20 @@ impl PeerTrustRecordV2 {
     pub fn to_bytes(&self) -> [u8; PEER_TRUST_RECORD_V2_LENGTH] {
         let mut output = [0u8; PEER_TRUST_RECORD_V2_LENGTH];
 
-        output[..PEER_TRUST_RECORD_DOMAIN.len()]
-            .copy_from_slice(PEER_TRUST_RECORD_DOMAIN);
+        output[..PEER_TRUST_RECORD_DOMAIN.len()].copy_from_slice(PEER_TRUST_RECORD_DOMAIN);
 
         output[VERSION_OFFSET..STATE_OFFSET]
             .copy_from_slice(&PEER_TRUST_RECORD_VERSION.to_be_bytes());
 
         output[STATE_OFFSET] = self.state as u8;
 
-        output[NODE_ID_OFFSET..KEY_ID_OFFSET]
-            .copy_from_slice(self.node_id.as_bytes());
+        output[NODE_ID_OFFSET..KEY_ID_OFFSET].copy_from_slice(self.node_id.as_bytes());
 
-        output[KEY_ID_OFFSET..PUBLIC_KEY_OFFSET]
-            .copy_from_slice(self.key_id.as_bytes());
+        output[KEY_ID_OFFSET..PUBLIC_KEY_OFFSET].copy_from_slice(self.key_id.as_bytes());
 
-        output[PUBLIC_KEY_OFFSET..ALGORITHM_OFFSET]
-            .copy_from_slice(&self.public_key);
+        output[PUBLIC_KEY_OFFSET..ALGORITHM_OFFSET].copy_from_slice(&self.public_key);
 
-        output[ALGORITHM_OFFSET..APPROVED_AT_OFFSET]
-            .copy_from_slice(&self.algorithm.to_be_bytes());
+        output[ALGORITHM_OFFSET..APPROVED_AT_OFFSET].copy_from_slice(&self.algorithm.to_be_bytes());
 
         output[APPROVED_AT_OFFSET..REVOKED_AT_OFFSET]
             .copy_from_slice(&self.approved_at_unix_ms.to_be_bytes());
@@ -269,8 +238,7 @@ impl PeerTrustRecordV2 {
         output[REVOKED_AT_OFFSET..STATEMENT_OFFSET]
             .copy_from_slice(&self.revoked_at_unix_ms.to_be_bytes());
 
-        output[STATEMENT_OFFSET..]
-            .copy_from_slice(&self.approval_statement.to_bytes());
+        output[STATEMENT_OFFSET..].copy_from_slice(&self.approval_statement.to_bytes());
 
         output
     }
@@ -317,13 +285,11 @@ mod tests {
         let node_id = NodeIdV2::from_bytes([0x31; 32]).unwrap();
         let keypair = DeviceKeyPair::from_seed(&[0x42; 32]);
 
-        IdentityStatementV2::create(node_id, &keypair, 1_800_000_000_000)
-            .unwrap()
+        IdentityStatementV2::create(node_id, &keypair, 1_800_000_000_000).unwrap()
     }
 
     fn fixture_record() -> PeerTrustRecordV2 {
-        PeerTrustRecordV2::paired(&fixture_statement(), 1_800_000_100_000)
-            .unwrap()
+        PeerTrustRecordV2::paired(&fixture_statement(), 1_800_000_100_000).unwrap()
     }
 
     #[test]
@@ -387,8 +353,7 @@ mod tests {
     #[test]
     fn rejects_unsupported_version() {
         let mut encoded = fixture_record().to_bytes();
-        encoded[VERSION_OFFSET..STATE_OFFSET]
-            .copy_from_slice(&2u16.to_be_bytes());
+        encoded[VERSION_OFFSET..STATE_OFFSET].copy_from_slice(&2u16.to_be_bytes());
 
         assert_eq!(
             PeerTrustRecordV2::from_bytes(&encoded),

@@ -11,24 +11,19 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rustix::fs::{
-    CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags,
-    flock, fstat, fsync, openat, openat2, renameat_with, unlinkat,
+    CWD, FileType, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, flock, fstat, fsync,
+    openat, openat2, renameat_with, unlinkat,
 };
 use rustix::process::geteuid;
 use zeroize::Zeroizing;
 
-use crate::encrypted_storage::{
-    EncryptedStorageError, StoragePurpose, decrypt, encrypt,
-};
+use crate::encrypted_storage::{EncryptedStorageError, StoragePurpose, decrypt, encrypt};
 use crate::identity_statement_v2::IdentityStatementV2;
 use crate::node_id_v2::NodeIdV2;
 use crate::peer_trust_record_v2::{
-    PEER_TRUST_RECORD_V2_LENGTH, PeerTrustRecordV2,
-    PeerTrustRecordV2Error, PeerTrustStateV2,
+    PEER_TRUST_RECORD_V2_LENGTH, PeerTrustRecordV2, PeerTrustRecordV2Error, PeerTrustStateV2,
 };
-use crate::storage_key::{
-    STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProviderError,
-};
+use crate::storage_key::{STORAGE_KEY_LENGTH, StorageKeyProvider, StorageKeyProviderError};
 
 const LOCK_FILE: &str = ".peer-trust.lock";
 const DIRECTORY_MODE: u32 = 0o700;
@@ -221,11 +216,7 @@ impl PeerTrustStoreV2 {
         let envelope = read_envelope(file)?;
         let key = self.key_provider.load_key()?;
 
-        let plaintext = decrypt(
-            &key,
-            StoragePurpose::PeerTrustRecord,
-            &envelope,
-        )?;
+        let plaintext = decrypt(&key, StoragePurpose::PeerTrustRecord, &envelope)?;
 
         if plaintext.len() != PEER_TRUST_RECORD_V2_LENGTH {
             return Err(PeerTrustStoreError::InvalidRecordLength);
@@ -342,16 +333,10 @@ impl PeerTrustStoreV2 {
             return Ok(false);
         };
 
-        Ok(
-            record.state() == PeerTrustStateV2::Paired
-                && Self::same_identity(&record, statement),
-        )
+        Ok(record.state() == PeerTrustStateV2::Paired && Self::same_identity(&record, statement))
     }
 
-    fn same_identity(
-        record: &PeerTrustRecordV2,
-        statement: &IdentityStatementV2,
-    ) -> bool {
+    fn same_identity(record: &PeerTrustRecordV2, statement: &IdentityStatementV2) -> bool {
         record.node_id() == statement.node_id()
             && record.key_id() == statement.key_id()
             && record.public_key() == statement.public_key()
@@ -411,15 +396,13 @@ impl PeerTrustStoreV2 {
     ) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, PeerTrustStoreError> {
         match self.key_provider.load_key() {
             Ok(key) => Ok(key),
-            Err(StorageKeyProviderError::NotFound) => {
-                match self.key_provider.create_key() {
-                    Ok(key) => Ok(key),
-                    Err(StorageKeyProviderError::AlreadyExists) => {
-                        self.key_provider.load_key().map_err(Into::into)
-                    }
-                    Err(error) => Err(error.into()),
+            Err(StorageKeyProviderError::NotFound) => match self.key_provider.create_key() {
+                Ok(key) => Ok(key),
+                Err(StorageKeyProviderError::AlreadyExists) => {
+                    self.key_provider.load_key().map_err(Into::into)
                 }
-            }
+                Err(error) => Err(error.into()),
+            },
             Err(error) => Err(error.into()),
         }
     }
@@ -434,10 +417,7 @@ impl PeerTrustStoreV2 {
             )));
         }
 
-        let suffix: String = random
-            .iter()
-            .map(|byte| format!("{byte:02x}"))
-            .collect();
+        let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
 
         random.fill(0);
 
@@ -452,11 +432,7 @@ impl PeerTrustStoreV2 {
     ) -> Result<(), PeerTrustStoreError> {
         let plaintext = record.to_bytes();
 
-        let envelope = encrypt(
-            &key,
-            StoragePurpose::PeerTrustRecord,
-            &plaintext,
-        )?;
+        let envelope = encrypt(&key, StoragePurpose::PeerTrustRecord, &plaintext)?;
 
         if envelope.len() != ENVELOPE_LENGTH {
             return Err(PeerTrustStoreError::InvalidRecordLength);
@@ -470,18 +446,10 @@ impl PeerTrustStoreV2 {
 
         let temporary_name = Self::random_temporary_name()?;
 
-        self.write_temporary(
-            &temporary_name,
-            &target_name,
-            envelope.as_slice(),
-            replace,
-        )
+        self.write_temporary(&temporary_name, &target_name, envelope.as_slice(), replace)
     }
 
-    fn validate_existing_target(
-        &self,
-        target_name: &str,
-    ) -> Result<(), PeerTrustStoreError> {
+    fn validate_existing_target(&self, target_name: &str) -> Result<(), PeerTrustStoreError> {
         let file = openat(
             self.directory.as_fd(),
             target_name,
@@ -510,11 +478,7 @@ impl PeerTrustStoreV2 {
         let fd = openat(
             self.directory.as_fd(),
             temporary_name,
-            OFlags::WRONLY
-                | OFlags::CREATE
-                | OFlags::EXCL
-                | OFlags::CLOEXEC
-                | OFlags::NOFOLLOW,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::CLOEXEC | OFlags::NOFOLLOW,
             Mode::from_bits_truncate(FILE_MODE),
         )?;
 
@@ -549,9 +513,7 @@ impl PeerTrustStoreV2 {
             })?;
 
             fsync(self.directory.as_fd()).map_err(|error| {
-                PeerTrustStoreError::PublishedDurabilityUnconfirmed(
-                    std::io::Error::from(error),
-                )
+                PeerTrustStoreError::PublishedDurabilityUnconfirmed(std::io::Error::from(error))
             })?;
 
             Ok(())
@@ -568,7 +530,6 @@ impl PeerTrustStoreV2 {
         result
     }
 }
-
 
 #[cfg(test)]
 mod tests {
@@ -596,9 +557,7 @@ mod tests {
     }
 
     impl StorageKeyProvider for MemoryProvider {
-        fn load_key(
-            &self,
-        ) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, StorageKeyProviderError> {
+        fn load_key(&self) -> Result<Zeroizing<[u8; STORAGE_KEY_LENGTH]>, StorageKeyProviderError> {
             self.load_calls.fetch_add(1, Ordering::SeqCst);
 
             self.key
@@ -634,13 +593,10 @@ mod tests {
             let mut random = [0u8; 16];
             getrandom::fill(&mut random).expect("generate test directory suffix");
 
-            let suffix: String = random.iter()
-                .map(|byte| format!("{byte:02x}"))
-                .collect();
+            let suffix: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
             random.fill(0);
 
-            let path = std::env::temp_dir()
-                .join(format!("byngonet-peer-trust-test-{suffix}"));
+            let path = std::env::temp_dir().join(format!("byngonet-peer-trust-test-{suffix}"));
 
             fs::create_dir(&path).expect("create test directory");
             fs::set_permissions(&path, fs::Permissions::from_mode(DIRECTORY_MODE))
@@ -656,22 +612,14 @@ mod tests {
 
     impl Drop for TestDirectory {
         fn drop(&mut self) {
-            let _ = fs::set_permissions(
-                &self.0,
-                fs::Permissions::from_mode(DIRECTORY_MODE),
-            );
+            let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(DIRECTORY_MODE));
             let _ = fs::remove_dir_all(&self.0);
         }
     }
 
-    fn fixture_statement(
-        node: NodeIdV2,
-        seed: [u8; 32],
-        issued_at: u64,
-    ) -> IdentityStatementV2 {
+    fn fixture_statement(node: NodeIdV2, seed: [u8; 32], issued_at: u64) -> IdentityStatementV2 {
         let keypair = DeviceKeyPair::from_seed(&seed);
-        IdentityStatementV2::create(node, &keypair, issued_at)
-            .expect("create identity statement")
+        IdentityStatementV2::create(node, &keypair, issued_at).expect("create identity statement")
     }
 
     fn fixture_node() -> NodeIdV2 {
@@ -682,8 +630,7 @@ mod tests {
         directory: &TestDirectory,
         provider: Arc<dyn StorageKeyProvider>,
     ) -> PeerTrustStoreV2 {
-        PeerTrustStoreV2::open(directory.path(), provider)
-            .expect("open peer-trust store")
+        PeerTrustStoreV2::open(directory.path(), provider).expect("open peer-trust store")
     }
 
     #[test]
@@ -746,11 +693,7 @@ mod tests {
         let provider = Arc::new(MemoryProvider::new());
         let store = open_store(&directory, provider.clone());
 
-        let statement = fixture_statement(
-            fixture_node(),
-            [0x42; 32],
-            1_800_000_000_000,
-        );
+        let statement = fixture_statement(fixture_node(), [0x42; 32], 1_800_000_000_000);
 
         assert!(!store.is_authorized(&statement).unwrap());
 
@@ -763,9 +706,9 @@ mod tests {
         assert_eq!(record.approved_at_unix_ms(), 1_800_000_100_000);
         assert_eq!(provider.create_calls.load(Ordering::SeqCst), 1);
 
-        let filename = directory.path().join(
-            PeerTrustStoreV2::record_name(statement.node_id())
-        );
+        let filename = directory
+            .path()
+            .join(PeerTrustStoreV2::record_name(statement.node_id()));
         let metadata = fs::metadata(filename).unwrap();
 
         assert_eq!(metadata.permissions().mode() & 0o7777, FILE_MODE);
