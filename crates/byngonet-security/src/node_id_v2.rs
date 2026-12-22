@@ -68,9 +68,7 @@ impl NodeIdV2 {
     }
 
     /// Construct an identifier from its exact 32-byte representation.
-    pub fn from_bytes(
-        bytes: [u8; NODE_ID_V2_BINARY_LENGTH],
-    ) -> Result<Self, NodeIdV2Error> {
+    pub fn from_bytes(bytes: [u8; NODE_ID_V2_BINARY_LENGTH]) -> Result<Self, NodeIdV2Error> {
         if bytes.iter().all(|byte| *byte == 0) {
             return Err(NodeIdV2Error::ReservedValue);
         }

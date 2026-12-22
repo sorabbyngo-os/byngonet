@@ -8,14 +8,10 @@ use std::fmt;
 use zeroize::Zeroizing;
 
 use crate::identity_continuity::IdentityContinuityProofV1ToV2;
-use crate::identity_statement::{IdentityStatement, IDENTITY_STATEMENT_LENGTH};
-use crate::identity_statement_v2::{
-    IdentityStatementV2, IDENTITY_STATEMENT_V2_LENGTH,
-};
+use crate::identity_statement::{IDENTITY_STATEMENT_LENGTH, IdentityStatement};
+use crate::identity_statement_v2::{IDENTITY_STATEMENT_V2_LENGTH, IdentityStatementV2};
 use crate::mapping::CountryMapping;
-use crate::persistent_identity_v2::{
-    PersistentIdentityV2, PERSISTENT_IDENTITY_V2_RECORD_LENGTH,
-};
+use crate::persistent_identity_v2::{PERSISTENT_IDENTITY_V2_RECORD_LENGTH, PersistentIdentityV2};
 
 const JOURNAL_MAGIC: &[u8; 8] = b"BYNGMIG\0";
 const MARKER_MAGIC: &[u8; 8] = b"BYNGACT\0";
@@ -24,15 +20,16 @@ const ACTIVE_IDENTITY_VERSION_V2: u32 = 2;
 const VERSION_FIELD_LENGTH: usize = 4;
 const DIGEST_LENGTH: usize = 32;
 
-const JOURNAL_LENGTH: usize =
-    8 + VERSION_FIELD_LENGTH
+const JOURNAL_LENGTH: usize = 8
+    + VERSION_FIELD_LENGTH
     + IDENTITY_STATEMENT_LENGTH
     + IDENTITY_STATEMENT_V2_LENGTH
     + crate::identity_continuity::IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH
     + PERSISTENT_IDENTITY_V2_RECORD_LENGTH;
 
-const MARKER_LENGTH: usize =
-    8 + VERSION_FIELD_LENGTH + VERSION_FIELD_LENGTH
+const MARKER_LENGTH: usize = 8
+    + VERSION_FIELD_LENGTH
+    + VERSION_FIELD_LENGTH
     + IDENTITY_STATEMENT_LENGTH
     + IDENTITY_STATEMENT_V2_LENGTH
     + crate::identity_continuity::IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH
@@ -122,12 +119,9 @@ impl MigrationJournal {
             return Err(MigrationStorageCodecError::UnsupportedFormatVersion);
         }
 
-        let v1_statement =
-            parse_v1_statement(input, &mut offset, mapping)?;
-        let v2_statement =
-            parse_v2_statement(input, &mut offset)?;
-        let proof =
-            parse_proof(input, &mut offset)?;
+        let v1_statement = parse_v1_statement(input, &mut offset, mapping)?;
+        let v2_statement = parse_v2_statement(input, &mut offset)?;
+        let proof = parse_proof(input, &mut offset)?;
 
         validate_components(&v1_statement, &v2_statement, &proof)?;
 
@@ -136,7 +130,8 @@ impl MigrationJournal {
             .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
         let v2_record = Zeroizing::new(
-            input.get(offset..record_end)
+            input
+                .get(offset..record_end)
                 .ok_or(MigrationStorageCodecError::InvalidLength)?
                 .to_vec(),
         );
@@ -233,12 +228,9 @@ impl ActiveIdentityMarker {
             return Err(MigrationStorageCodecError::UnsupportedActiveIdentityVersion);
         }
 
-        let v1_statement =
-            parse_v1_statement(input, &mut offset, mapping)?;
-        let v2_statement =
-            parse_v2_statement(input, &mut offset)?;
-        let proof =
-            parse_proof(input, &mut offset)?;
+        let v1_statement = parse_v1_statement(input, &mut offset, mapping)?;
+        let v2_statement = parse_v2_statement(input, &mut offset)?;
+        let proof = parse_proof(input, &mut offset)?;
 
         validate_components(&v1_statement, &v2_statement, &proof)?;
 
@@ -246,7 +238,8 @@ impl ActiveIdentityMarker {
             .checked_add(DIGEST_LENGTH)
             .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
-        let digest_slice = input.get(offset..digest_end)
+        let digest_slice = input
+            .get(offset..digest_end)
             .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
         if digest_end != input.len() {
@@ -296,7 +289,8 @@ fn validate_components(
     v2.verify()
         .map_err(|_| MigrationStorageCodecError::InvalidV2Statement)?;
 
-    proof.verify(v1, v2)
+    proof
+        .verify(v1, v2)
         .map_err(|_| MigrationStorageCodecError::InvalidContinuityProof)?;
 
     Ok(())
@@ -325,7 +319,8 @@ fn parse_v1_statement(
         .checked_add(IDENTITY_STATEMENT_LENGTH)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
-    let bytes = input.get(*offset..end)
+    let bytes = input
+        .get(*offset..end)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
     *offset = end;
@@ -333,7 +328,8 @@ fn parse_v1_statement(
     let statement = IdentityStatement::from_bytes(bytes, mapping)
         .map_err(|_| MigrationStorageCodecError::InvalidV1Statement)?;
 
-    statement.verify()
+    statement
+        .verify()
         .map_err(|_| MigrationStorageCodecError::InvalidV1Statement)?;
 
     Ok(statement)
@@ -347,7 +343,8 @@ fn parse_v2_statement(
         .checked_add(IDENTITY_STATEMENT_V2_LENGTH)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
-    let bytes = input.get(*offset..end)
+    let bytes = input
+        .get(*offset..end)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
     *offset = end;
@@ -360,14 +357,14 @@ fn parse_proof(
     input: &[u8],
     offset: &mut usize,
 ) -> Result<IdentityContinuityProofV1ToV2, MigrationStorageCodecError> {
-    let length =
-        crate::identity_continuity::IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH;
+    let length = crate::identity_continuity::IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH;
 
     let end = offset
         .checked_add(length)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
-    let bytes = input.get(*offset..end)
+    let bytes = input
+        .get(*offset..end)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
     *offset = end;
@@ -376,21 +373,20 @@ fn parse_proof(
         .map_err(|_| MigrationStorageCodecError::InvalidContinuityProof)
 }
 
-fn read_u32(
-    input: &[u8],
-    offset: &mut usize,
-) -> Result<u32, MigrationStorageCodecError> {
+fn read_u32(input: &[u8], offset: &mut usize) -> Result<u32, MigrationStorageCodecError> {
     let end = offset
         .checked_add(4)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
-    let bytes = input.get(*offset..end)
+    let bytes = input
+        .get(*offset..end)
         .ok_or(MigrationStorageCodecError::InvalidLength)?;
 
     *offset = end;
 
     Ok(u32::from_be_bytes(
-        bytes.try_into()
+        bytes
+            .try_into()
             .map_err(|_| MigrationStorageCodecError::InvalidLength)?,
     ))
 }
@@ -420,7 +416,8 @@ mod tests {
             Some(country),
             &mapping,
             timestamp,
-        ).unwrap();
+        )
+        .unwrap();
 
         let v1_statement = v1.statement().clone();
         let migration = v1.migrate_to_v2(timestamp + 1).unwrap();

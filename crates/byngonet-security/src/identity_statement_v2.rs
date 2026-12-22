@@ -219,7 +219,8 @@ impl IdentityStatementV2 {
 
         output[PUBLIC_KEY_OFFSET..TIMESTAMP_OFFSET].copy_from_slice(&self.public_key);
 
-        output[TIMESTAMP_OFFSET..ALGORITHM_OFFSET].copy_from_slice(&self.issued_at_unix_ms.to_be_bytes());
+        output[TIMESTAMP_OFFSET..ALGORITHM_OFFSET]
+            .copy_from_slice(&self.issued_at_unix_ms.to_be_bytes());
 
         output[ALGORITHM_OFFSET..SIGNATURE_OFFSET].copy_from_slice(&self.algorithm.to_be_bytes());
 
@@ -404,7 +405,8 @@ mod tests {
 
         let other_key = DeviceKeyPair::from_seed(&[0x55; 32]);
         let second =
-            IdentityStatementV2::create(*first.node_id(), &other_key, first.issued_at_unix_ms()).unwrap();
+            IdentityStatementV2::create(*first.node_id(), &other_key, first.issued_at_unix_ms())
+                .unwrap();
 
         assert_ne!(first.key_id(), second.key_id());
         assert_ne!(first.public_key(), second.public_key());

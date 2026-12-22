@@ -27,10 +27,7 @@ const STATEMENT_LENGTH_FIELD: usize = 4;
 const CHECKSUM_LENGTH: usize = 32;
 
 const PAYLOAD_LENGTH: usize =
-    NODE_ID_LENGTH
-    + PRIVATE_SEED_LENGTH
-    + STATEMENT_LENGTH_FIELD
-    + IDENTITY_STATEMENT_V2_LENGTH;
+    NODE_ID_LENGTH + PRIVATE_SEED_LENGTH + STATEMENT_LENGTH_FIELD + IDENTITY_STATEMENT_V2_LENGTH;
 
 /// Exact serialized V2 record length: 287 bytes.
 pub const PERSISTENT_IDENTITY_V2_RECORD_LENGTH: usize =
@@ -53,26 +50,24 @@ pub enum PersistentIdentityV2Error {
 impl fmt::Display for PersistentIdentityV2Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidLength =>
-                write!(f, "persistent identity V2 record has an invalid length"),
-            Self::InvalidMagic =>
-                write!(f, "persistent identity V2 record magic is invalid"),
-            Self::UnsupportedRecordVersion =>
-                write!(f, "persistent identity V2 record version is unsupported"),
-            Self::InvalidPayloadLength =>
-                write!(f, "persistent identity V2 payload length is invalid"),
-            Self::InvalidChecksum =>
-                write!(f, "persistent identity V2 checksum is invalid"),
-            Self::InvalidNodeId =>
-                write!(f, "persistent identity V2 NodeId is invalid"),
-            Self::KeyMismatch =>
-                write!(f, "persistent identity V2 key does not match its statement"),
-            Self::RandomGenerationFailed =>
-                write!(f, "persistent identity V2 secure generation failed"),
-            Self::NodeId(error) =>
-                write!(f, "persistent identity V2 NodeId error: {error}"),
-            Self::Statement(error) =>
-                write!(f, "persistent identity V2 statement error: {error}"),
+            Self::InvalidLength => write!(f, "persistent identity V2 record has an invalid length"),
+            Self::InvalidMagic => write!(f, "persistent identity V2 record magic is invalid"),
+            Self::UnsupportedRecordVersion => {
+                write!(f, "persistent identity V2 record version is unsupported")
+            }
+            Self::InvalidPayloadLength => {
+                write!(f, "persistent identity V2 payload length is invalid")
+            }
+            Self::InvalidChecksum => write!(f, "persistent identity V2 checksum is invalid"),
+            Self::InvalidNodeId => write!(f, "persistent identity V2 NodeId is invalid"),
+            Self::KeyMismatch => {
+                write!(f, "persistent identity V2 key does not match its statement")
+            }
+            Self::RandomGenerationFailed => {
+                write!(f, "persistent identity V2 secure generation failed")
+            }
+            Self::NodeId(error) => write!(f, "persistent identity V2 NodeId error: {error}"),
+            Self::Statement(error) => write!(f, "persistent identity V2 statement error: {error}"),
         }
     }
 }
@@ -121,19 +116,15 @@ impl PersistentIdentityV2 {
     /// This does not persist the identity.
     pub fn generate(issued_at_unix_ms: u64) -> Result<Self, PersistentIdentityV2Error> {
         let node_id = NodeIdV2::generate().map_err(|error| match error {
-            NodeIdV2Error::Random(_) =>
-                PersistentIdentityV2Error::RandomGenerationFailed,
+            NodeIdV2Error::Random(_) => PersistentIdentityV2Error::RandomGenerationFailed,
             other => PersistentIdentityV2Error::NodeId(other),
         })?;
 
         let key_pair = DeviceKeyPair::generate()
             .map_err(|_| PersistentIdentityV2Error::RandomGenerationFailed)?;
 
-        let statement = IdentityStatementV2::create(
-            node_id,
-            &key_pair,
-            issued_at_unix_ms,
-        ).map_err(PersistentIdentityV2Error::Statement)?;
+        let statement = IdentityStatementV2::create(node_id, &key_pair, issued_at_unix_ms)
+            .map_err(PersistentIdentityV2Error::Statement)?;
 
         Ok(Self {
             node_id,
@@ -206,10 +197,7 @@ impl PersistentIdentityV2 {
             nonce,
         };
 
-        crate::protocol_auth_v2::sign_session_offer_v2(
-            &context,
-            &self.key_pair,
-        )
+        crate::protocol_auth_v2::sign_session_offer_v2(&context, &self.key_pair)
     }
 
     #[cfg(test)]
@@ -221,9 +209,7 @@ impl PersistentIdentityV2 {
     ///
     /// This function is crate-private until the V2 storage lifecycle
     /// and authenticated storage backend are designed.
-    pub(crate) fn from_record_bytes(
-        input: &[u8],
-    ) -> Result<Self, PersistentIdentityV2Error> {
+    pub(crate) fn from_record_bytes(input: &[u8]) -> Result<Self, PersistentIdentityV2Error> {
         if input.len() != PERSISTENT_IDENTITY_V2_RECORD_LENGTH {
             return Err(PersistentIdentityV2Error::InvalidLength);
         }
@@ -256,15 +242,12 @@ impl PersistentIdentityV2 {
 
         let mut offset = HEADER_LENGTH;
 
-        let node_bytes: [u8; NODE_ID_LENGTH] =
-            read_array(input, &mut offset)?;
+        let node_bytes: [u8; NODE_ID_LENGTH] = read_array(input, &mut offset)?;
 
         let node_id = NodeIdV2::from_bytes(node_bytes)
             .map_err(|_| PersistentIdentityV2Error::InvalidNodeId)?;
 
-        let seed = Zeroizing::new(
-            read_array::<PRIVATE_SEED_LENGTH>(input, &mut offset)?
-        );
+        let seed = Zeroizing::new(read_array::<PRIVATE_SEED_LENGTH>(input, &mut offset)?);
         let key_pair = DeviceKeyPair::from_seed(&seed);
 
         let statement_length = read_u32(input, &mut offset)? as usize;
@@ -307,9 +290,7 @@ impl PersistentIdentityV2 {
     /// The output contains a plaintext private-key seed.
     /// Zeroizing clears the output buffer when it is dropped.
     pub(crate) fn to_record_bytes(&self) -> Zeroizing<Vec<u8>> {
-        let mut output = Zeroizing::new(
-            Vec::with_capacity(PERSISTENT_IDENTITY_V2_RECORD_LENGTH)
-        );
+        let mut output = Zeroizing::new(Vec::with_capacity(PERSISTENT_IDENTITY_V2_RECORD_LENGTH));
 
         output.extend_from_slice(MAGIC);
         output.extend_from_slice(&RECORD_VERSION.to_be_bytes());
@@ -324,8 +305,7 @@ impl PersistentIdentityV2 {
         output.extend_from_slice(&(statement.len() as u32).to_be_bytes());
         output.extend_from_slice(&statement);
 
-        let checksum: [u8; CHECKSUM_LENGTH] =
-            Sha256::digest(&output).into();
+        let checksum: [u8; CHECKSUM_LENGTH] = Sha256::digest(&output).into();
         output.extend_from_slice(&checksum);
 
         output
@@ -346,14 +326,12 @@ fn read_array<const N: usize>(
 
     *offset = end;
 
-    bytes.try_into()
+    bytes
+        .try_into()
         .map_err(|_| PersistentIdentityV2Error::InvalidLength)
 }
 
-fn read_u32(
-    input: &[u8],
-    offset: &mut usize,
-) -> Result<u32, PersistentIdentityV2Error> {
+fn read_u32(input: &[u8], offset: &mut usize) -> Result<u32, PersistentIdentityV2Error> {
     Ok(u32::from_be_bytes(read_array(input, offset)?))
 }
 
@@ -367,8 +345,7 @@ mod tests {
 
     fn update_checksum(bytes: &mut [u8]) {
         let checksum_offset = HEADER_LENGTH + PAYLOAD_LENGTH;
-        let checksum: [u8; CHECKSUM_LENGTH] =
-            Sha256::digest(&bytes[..checksum_offset]).into();
+        let checksum: [u8; CHECKSUM_LENGTH] = Sha256::digest(&bytes[..checksum_offset]).into();
 
         bytes[checksum_offset..].copy_from_slice(&checksum);
     }
@@ -379,10 +356,7 @@ mod tests {
 
         identity.statement().verify().unwrap();
 
-        assert_eq!(
-            identity.statement().node_id(),
-            identity.node_id()
-        );
+        assert_eq!(identity.statement().node_id(), identity.node_id());
         assert_eq!(
             identity.statement().public_key(),
             identity.key_pair().public_key()
@@ -397,18 +371,14 @@ mod tests {
         assert_eq!(bytes.len(), 287);
         assert_eq!(bytes.len(), PERSISTENT_IDENTITY_V2_RECORD_LENGTH);
 
-        let restored =
-            PersistentIdentityV2::from_record_bytes(&bytes).unwrap();
+        let restored = PersistentIdentityV2::from_record_bytes(&bytes).unwrap();
 
         assert_eq!(restored.node_id(), identity.node_id());
         assert_eq!(
             restored.key_pair().public_key(),
             identity.key_pair().public_key()
         );
-        assert_eq!(
-            restored.key_pair().key_id(),
-            identity.key_pair().key_id()
-        );
+        assert_eq!(restored.key_pair().key_id(), identity.key_pair().key_id());
         assert_eq!(restored.statement(), identity.statement());
         assert_eq!(
             restored.statement().issued_at_unix_ms(),
@@ -422,9 +392,7 @@ mod tests {
         let bytes = identity.to_record_bytes();
 
         assert!(matches!(
-            PersistentIdentityV2::from_record_bytes(
-                &bytes[..bytes.len() - 1]
-            ),
+            PersistentIdentityV2::from_record_bytes(&bytes[..bytes.len() - 1]),
             Err(PersistentIdentityV2Error::InvalidLength)
         ));
     }
@@ -502,11 +470,8 @@ mod tests {
         let mut bytes = identity.to_record_bytes();
 
         // Statement signature begins after its 107-byte signed header.
-        let signature_offset = HEADER_LENGTH
-            + NODE_ID_LENGTH
-            + PRIVATE_SEED_LENGTH
-            + STATEMENT_LENGTH_FIELD
-            + 107;
+        let signature_offset =
+            HEADER_LENGTH + NODE_ID_LENGTH + PRIVATE_SEED_LENGTH + STATEMENT_LENGTH_FIELD + 107;
 
         bytes[signature_offset] ^= 1;
         update_checksum(&mut bytes);
@@ -525,8 +490,7 @@ mod tests {
         let mut bytes = identity.to_record_bytes();
 
         let seed_offset = HEADER_LENGTH + NODE_ID_LENGTH;
-        bytes[seed_offset..seed_offset + PRIVATE_SEED_LENGTH]
-            .fill(0x5A);
+        bytes[seed_offset..seed_offset + PRIVATE_SEED_LENGTH].fill(0x5A);
 
         update_checksum(&mut bytes);
 

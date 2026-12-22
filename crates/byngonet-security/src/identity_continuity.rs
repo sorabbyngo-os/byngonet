@@ -16,8 +16,7 @@ const VERSION: u16 = 1;
 
 const SIGNED_FIELDS_LENGTH: usize = DOMAIN.len() + 2 + 32 + 32 + 32 + 32 + 8;
 
-pub const IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH: usize =
-    SIGNED_FIELDS_LENGTH + 64;
+pub const IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH: usize = SIGNED_FIELDS_LENGTH + 64;
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub enum IdentityContinuityProofError {
@@ -43,7 +42,9 @@ impl fmt::Display for IdentityContinuityProofError {
             Self::InvalidNewStatement => "new V2 identity statement is invalid",
             Self::IdentityKeyMismatch => "V1 and V2 identity keys do not match",
             Self::StatementMismatch => "identity statements do not match the continuity proof",
-            Self::TimestampMismatch => "identity continuity proof timestamp does not match the V2 identity statement",
+            Self::TimestampMismatch => {
+                "identity continuity proof timestamp does not match the V2 identity statement"
+            }
             Self::InvalidPublicKey => "identity continuity proof public key is invalid",
             Self::InvalidSignature => "identity continuity proof signature is invalid",
         };
@@ -110,9 +111,7 @@ impl IdentityContinuityProofV1ToV2 {
     /// Parse the canonical binary representation.
     ///
     /// Parsing checks structure only. Call verify() to authenticate the proof.
-    pub fn from_bytes(
-        input: &[u8],
-    ) -> Result<Self, IdentityContinuityProofError> {
+    pub fn from_bytes(input: &[u8]) -> Result<Self, IdentityContinuityProofError> {
         if input.len() != IDENTITY_CONTINUITY_PROOF_V1_TO_V2_LENGTH {
             return Err(IdentityContinuityProofError::InvalidLength);
         }
@@ -248,10 +247,7 @@ fn read_array<const N: usize>(
         .map_err(|_| IdentityContinuityProofError::InvalidLength)
 }
 
-fn read_u16(
-    input: &[u8],
-    offset: &mut usize,
-) -> Result<u16, IdentityContinuityProofError> {
+fn read_u16(input: &[u8], offset: &mut usize) -> Result<u16, IdentityContinuityProofError> {
     Ok(u16::from_be_bytes(read_array(input, offset)?))
 }
 
@@ -271,13 +267,11 @@ mod tests {
     ) {
         let mapping = CountryMapping::embedded().unwrap();
         let country = CountryCode::parse("KE").unwrap();
-        let old_node_id =
-            NodeId::generate(Continent::Africa, Some(country), &mapping).unwrap();
+        let old_node_id = NodeId::generate(Continent::Africa, Some(country), &mapping).unwrap();
         let new_node_id = NodeIdV2::from_bytes([0x62; 32]).unwrap();
         let key_pair = DeviceKeyPair::from_seed(&[0x42; 32]);
 
-        let old_statement =
-            IdentityStatement::create(old_node_id, &key_pair, 1_800_000_000_000);
+        let old_statement = IdentityStatement::create(old_node_id, &key_pair, 1_800_000_000_000);
         let new_statement =
             IdentityStatementV2::create(new_node_id, &key_pair, 1_800_000_000_001).unwrap();
 
@@ -287,13 +281,8 @@ mod tests {
     #[test]
     fn creates_verifies_and_roundtrips_proof() {
         let (_mapping, old, new, key_pair) = fixture();
-        let proof = IdentityContinuityProofV1ToV2::create(
-            &old,
-            &new,
-            &key_pair,
-            1_800_000_000_001,
-        )
-        .unwrap();
+        let proof = IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, 1_800_000_000_001)
+            .unwrap();
 
         assert!(proof.verify(&old, &new).is_ok());
 
@@ -316,9 +305,8 @@ mod tests {
     #[test]
     fn rejects_invalid_domain() {
         let (_mapping, old, new, key_pair) = fixture();
-        let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_001,
-        ).unwrap();
+        let proof = IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, 1_800_000_000_001)
+            .unwrap();
 
         let mut bytes = proof.to_bytes();
         bytes[0] ^= 1;
@@ -332,9 +320,8 @@ mod tests {
     #[test]
     fn rejects_unsupported_version() {
         let (_mapping, old, new, key_pair) = fixture();
-        let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_001,
-        ).unwrap();
+        let proof = IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, 1_800_000_000_001)
+            .unwrap();
 
         let mut bytes = proof.to_bytes();
         bytes[DOMAIN.len() + 1] ^= 1;
@@ -348,9 +335,8 @@ mod tests {
     #[test]
     fn rejects_signature_tampering() {
         let (_mapping, old, new, key_pair) = fixture();
-        let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_001,
-        ).unwrap();
+        let proof = IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, 1_800_000_000_001)
+            .unwrap();
 
         let mut bytes = proof.to_bytes();
         *bytes.last_mut().unwrap() ^= 1;
@@ -365,16 +351,16 @@ mod tests {
     #[test]
     fn rejects_different_v2_statement() {
         let (_mapping, old, new, key_pair) = fixture();
-        let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_001,
-        ).unwrap();
+        let proof = IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, 1_800_000_000_001)
+            .unwrap();
 
         let other_key = DeviceKeyPair::from_seed(&[0x53; 32]);
         let other = IdentityStatementV2::create(
             NodeIdV2::from_bytes([0x63; 32]).unwrap(),
             &other_key,
             1_800_000_000_001,
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(
             proof.verify(&old, &other),
@@ -385,15 +371,15 @@ mod tests {
     #[test]
     fn rejects_statement_substitution_with_same_key() {
         let (_mapping, old, new, key_pair) = fixture();
-        let proof = IdentityContinuityProofV1ToV2::create(
-            &old, &new, &key_pair, 1_800_000_000_001,
-        ).unwrap();
+        let proof = IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, 1_800_000_000_001)
+            .unwrap();
 
         let substituted = IdentityStatementV2::create(
             NodeIdV2::from_bytes([0x64; 32]).unwrap(),
             &key_pair,
             1_800_000_000_001,
-        ).unwrap();
+        )
+        .unwrap();
 
         assert_eq!(
             proof.verify(&old, &substituted),
@@ -419,13 +405,9 @@ mod tests {
     #[test]
     fn refuses_mismatched_timestamp_during_verification() {
         let (_mapping, old, new, key_pair) = fixture();
-        let mut proof = IdentityContinuityProofV1ToV2::create(
-            &old,
-            &new,
-            &key_pair,
-            new.issued_at_unix_ms(),
-        )
-        .unwrap();
+        let mut proof =
+            IdentityContinuityProofV1ToV2::create(&old, &new, &key_pair, new.issued_at_unix_ms())
+                .unwrap();
 
         proof.issued_at_unix_ms += 1;
 
@@ -441,9 +423,7 @@ mod tests {
         let wrong_key = DeviceKeyPair::from_seed(&[0x77; 32]);
 
         assert!(matches!(
-            IdentityContinuityProofV1ToV2::create(
-                &old, &new, &wrong_key, 1_800_000_000_001,
-            ),
+            IdentityContinuityProofV1ToV2::create(&old, &new, &wrong_key, 1_800_000_000_001,),
             Err(IdentityContinuityProofError::IdentityKeyMismatch)
         ));
     }

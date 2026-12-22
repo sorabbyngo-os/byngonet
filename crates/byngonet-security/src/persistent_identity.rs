@@ -5,19 +5,16 @@
 
 use crate::cryptography::DeviceKeyPair;
 use crate::identity_continuity::IdentityContinuityProofV1ToV2;
-use crate::identity_migration::{
-    IdentityMigrationError,
-    IdentityMigrationV1ToV2,
-};
-use crate::identity_statement_v2::IdentityStatementV2;
-use crate::node_id_v2::NodeIdV2;
-use crate::persistent_identity_v2::PersistentIdentityV2;
+use crate::identity_migration::{IdentityMigrationError, IdentityMigrationV1ToV2};
 use crate::identity_statement::{
     IDENTITY_STATEMENT_LENGTH, IdentityStatement, IdentityStatementError,
 };
+use crate::identity_statement_v2::IdentityStatementV2;
 use crate::identity_transition::{IdentityTransition, IdentityTransitionError};
 use crate::mapping::{Continent, CountryCode, CountryMapping, MappingError};
 use crate::node_id::{NODE_ID_BINARY_LENGTH, NodeId, NodeIdError};
+use crate::node_id_v2::NodeIdV2;
+use crate::persistent_identity_v2::PersistentIdentityV2;
 use crate::protocol_auth::{self, ProtocolAuthError, SessionOfferContext};
 
 use sha2::{Digest, Sha256};
@@ -215,15 +212,10 @@ impl PersistentIdentity {
             return Err(IdentityMigrationError::SourceIdentityMismatch);
         }
 
-        let new_node_id = NodeIdV2::generate()
-            .map_err(IdentityMigrationError::NodeIdGeneration)?;
+        let new_node_id = NodeIdV2::generate().map_err(IdentityMigrationError::NodeIdGeneration)?;
 
-        let new_statement = IdentityStatementV2::create(
-            new_node_id,
-            &key_pair,
-            issued_at_unix_ms,
-        )
-        .map_err(IdentityMigrationError::V2Statement)?;
+        let new_statement = IdentityStatementV2::create(new_node_id, &key_pair, issued_at_unix_ms)
+            .map_err(IdentityMigrationError::V2Statement)?;
 
         let proof = IdentityContinuityProofV1ToV2::create(
             &statement,
@@ -237,12 +229,9 @@ impl PersistentIdentity {
             .verify(&statement, &new_statement)
             .map_err(IdentityMigrationError::ContinuityProof)?;
 
-        let identity = PersistentIdentityV2::from_migration_parts(
-            new_node_id,
-            key_pair,
-            new_statement,
-        )
-        .map_err(IdentityMigrationError::DestinationIdentity)?;
+        let identity =
+            PersistentIdentityV2::from_migration_parts(new_node_id, key_pair, new_statement)
+                .map_err(IdentityMigrationError::DestinationIdentity)?;
 
         Ok(IdentityMigrationV1ToV2::new(identity, proof))
     }
@@ -513,9 +502,7 @@ mod tests {
 
         let migration_timestamp = 1_800_000_500_000;
 
-        let migration = identity
-            .migrate_to_v2(migration_timestamp)
-            .unwrap();
+        let migration = identity.migrate_to_v2(migration_timestamp).unwrap();
 
         let new_identity = migration.identity();
         let proof = migration.proof();
@@ -540,7 +527,11 @@ mod tests {
         );
 
         // The proof binds the exact old and new statements.
-        assert!(proof.verify(&old_statement, new_identity.statement()).is_ok());
+        assert!(
+            proof
+                .verify(&old_statement, new_identity.statement())
+                .is_ok()
+        );
         assert_eq!(proof.key_id(), old_key_id);
         assert_eq!(proof.public_key(), &old_public_key);
         assert_eq!(proof.issued_at_unix_ms(), migration_timestamp);

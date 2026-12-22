@@ -6,15 +6,9 @@
 
 use std::fmt;
 
-use crate::identity_continuity::{
-    IdentityContinuityProofError,
-    IdentityContinuityProofV1ToV2,
-};
+use crate::identity_continuity::{IdentityContinuityProofError, IdentityContinuityProofV1ToV2};
 use crate::node_id_v2::NodeIdV2Error;
-use crate::persistent_identity_v2::{
-    PersistentIdentityV2,
-    PersistentIdentityV2Error,
-};
+use crate::persistent_identity_v2::{PersistentIdentityV2, PersistentIdentityV2Error};
 
 /// The result of successfully migrating a V1 identity to V2.
 ///
@@ -42,9 +36,7 @@ impl IdentityMigrationV1ToV2 {
     }
 
     /// Consume the result and return the V2 identity and continuity proof.
-    pub fn into_parts(
-        self,
-    ) -> (PersistentIdentityV2, IdentityContinuityProofV1ToV2) {
+    pub fn into_parts(self) -> (PersistentIdentityV2, IdentityContinuityProofV1ToV2) {
         (self.identity, self.proof)
     }
 }
@@ -62,18 +54,16 @@ pub enum IdentityMigrationError {
 impl fmt::Display for IdentityMigrationError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::InvalidSourceStatement =>
-                f.write_str("source V1 identity statement is invalid"),
-            Self::SourceIdentityMismatch =>
-                f.write_str("source V1 identity fields do not match its signed statement"),
-            Self::NodeIdGeneration(error) =>
-                write!(f, "V2 NodeId generation failed: {error}"),
-            Self::V2Statement(error) =>
-                write!(f, "V2 identity statement creation failed: {error}"),
-            Self::ContinuityProof(error) =>
-                write!(f, "V1-to-V2 continuity proof failed: {error}"),
-            Self::DestinationIdentity(error) =>
-                write!(f, "V2 identity construction failed: {error}"),
+            Self::InvalidSourceStatement => f.write_str("source V1 identity statement is invalid"),
+            Self::SourceIdentityMismatch => {
+                f.write_str("source V1 identity fields do not match its signed statement")
+            }
+            Self::NodeIdGeneration(error) => write!(f, "V2 NodeId generation failed: {error}"),
+            Self::V2Statement(error) => write!(f, "V2 identity statement creation failed: {error}"),
+            Self::ContinuityProof(error) => write!(f, "V1-to-V2 continuity proof failed: {error}"),
+            Self::DestinationIdentity(error) => {
+                write!(f, "V2 identity construction failed: {error}")
+            }
         }
     }
 }
