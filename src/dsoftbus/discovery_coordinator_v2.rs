@@ -123,7 +123,7 @@ impl fmt::Display for CoordinatorError {
             }
             Self::ConnectionIdExhausted => f.write_str("connection identifier space exhausted"),
             Self::InvalidConnectionDeadline => {
-                f.write_str("connection deadline must be later than the supplied time")
+                f.write_str("connection deadline is expired or not later than the reference time")
             }
             Self::ConnectorFailed { backend_id, error } => {
                 write!(f, "connector for backend {backend_id:?} failed: {error}")
@@ -603,6 +603,10 @@ impl DiscoveryCoordinator {
             return Err(CoordinatorError::InvalidState);
         }
 
+        if deadline <= Instant::now() {
+            return Err(CoordinatorError::InvalidConnectionDeadline);
+        }
+
         if self.refresh_expiry(now)? {
             return Err(CoordinatorError::CandidateUnavailable(candidate_id));
         }
@@ -641,6 +645,10 @@ impl DiscoveryCoordinator {
         let id_value = self
             .next_connection_id
             .ok_or(CoordinatorError::ConnectionIdExhausted)?;
+
+        if deadline <= Instant::now() {
+            return Err(CoordinatorError::InvalidConnectionDeadline);
+        }
 
         let transport = self.connectors[connector_index]
             .connector
@@ -710,6 +718,10 @@ impl DiscoveryCoordinator {
             .find(|entry| entry.id == connection_id)
             .ok_or(CoordinatorError::ConnectionNotFound(connection_id))?;
 
+        if deadline <= Instant::now() {
+            return Err(CoordinatorError::InvalidConnectionDeadline);
+        }
+
         entry
             .transport
             .send_message(message, deadline)
@@ -734,6 +746,10 @@ impl DiscoveryCoordinator {
             .iter_mut()
             .find(|entry| entry.id == connection_id)
             .ok_or(CoordinatorError::ConnectionNotFound(connection_id))?;
+
+        if deadline <= Instant::now() {
+            return Err(CoordinatorError::InvalidConnectionDeadline);
+        }
 
         let length = entry
             .transport
@@ -1048,6 +1064,7 @@ mod tests {
         received_message: Rc<RefCell<Vec<u8>>>,
         reported_receive_length: Rc<Cell<Option<usize>>>,
         receive_error: Rc<Cell<Option<TransportError>>>,
+        receive_calls: Rc<Cell<usize>>,
     }
 
     struct TransportProbe {
@@ -1077,6 +1094,10 @@ mod tests {
             buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
             _deadline: Instant,
         ) -> Result<usize, TransportError> {
+            self.control
+                .receive_calls
+                .set(self.control.receive_calls.get() + 1);
+
             if let Some(error) = self.control.receive_error.get() {
                 return Err(error);
             }
@@ -1712,6 +1733,24 @@ mod tests {
     }
 
     #[test]
+    fn security_transport_rejects_expired_send_before_transport_io() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(614);
+        let connection_deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, connection_deadline)
+            .unwrap();
+        let expired_deadline = now.checked_sub(Duration::from_secs(1)).unwrap();
+
+        assert_eq!(
+            coordinator.send_security_message(connection, &[0x02, 0x01], expired_deadline),
+            Err(CoordinatorError::InvalidConnectionDeadline)
+        );
+
+        assert!(control.sent_messages.borrow().is_empty());
+        assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
     fn security_transport_rejects_invalid_outbound_lengths_before_send() {
         let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(701);
         let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
@@ -1757,6 +1796,26 @@ mod tests {
 
         assert_eq!(length, 4);
         assert_eq!(&buffer[..length], &[0x02, 0x05, 0x10, 0x20]);
+        assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
+    fn security_transport_rejects_expired_receive_before_transport_io() {
+        let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(615);
+        let connection_deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+        let connection = coordinator
+            .connect_candidate(candidate, now, connection_deadline)
+            .unwrap();
+        let expired_deadline = now.checked_sub(Duration::from_secs(1)).unwrap();
+
+        let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert_eq!(
+            coordinator.receive_security_message(connection, &mut buffer, expired_deadline),
+            Err(CoordinatorError::InvalidConnectionDeadline)
+        );
+
+        assert_eq!(control.receive_calls.get(), 0);
         assert_eq!(coordinator.connection_count(), 1);
     }
 
@@ -2017,6 +2076,23 @@ mod tests {
 
         assert_eq!(
             coordinator.connect_candidate(candidate, now, now),
+            Err(CoordinatorError::InvalidConnectionDeadline)
+        );
+
+        assert!(handles.borrow().is_empty());
+        assert_eq!(coordinator.connection_count(), 0);
+    }
+
+    #[test]
+    fn expired_connection_deadline_does_not_invoke_connector() {
+        let (mut coordinator, now, candidate, handles, _, _, _) =
+            coordinator_with_candidate(2, 613);
+
+        let validation_time = now.checked_sub(Duration::from_secs(2)).unwrap();
+        let expired_deadline = now.checked_sub(Duration::from_secs(1)).unwrap();
+
+        assert_eq!(
+            coordinator.connect_candidate(candidate, validation_time, expired_deadline),
             Err(CoordinatorError::InvalidConnectionDeadline)
         );
 
