@@ -864,6 +864,7 @@ mod tests {
     struct DuplexTransportProbe {
         inbound: mpsc::Receiver<Vec<u8>>,
         outbound: mpsc::Sender<Vec<u8>>,
+        control: InboundTransportControl,
     }
 
     impl ConnectedTransport for DuplexTransportProbe {
@@ -872,6 +873,12 @@ mod tests {
             message: &[u8],
             _deadline: Instant,
         ) -> Result<(), TransportError> {
+            let remaining = self.control.send_failures.get();
+            if remaining > 0 {
+                self.control.send_failures.set(remaining - 1);
+                return Err(TransportError::IoFailure);
+            }
+
             self.outbound
                 .send(message.to_vec())
                 .map_err(|_| TransportError::Closed)
@@ -882,6 +889,16 @@ mod tests {
             buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
             _deadline: Instant,
         ) -> Result<usize, TransportError> {
+            self.control
+                .receive_calls
+                .set(self.control.receive_calls.get() + 1);
+
+            let remaining = self.control.receive_failures.get();
+            if remaining > 0 {
+                self.control.receive_failures.set(remaining - 1);
+                return Err(TransportError::IoFailure);
+            }
+
             let message = self
                 .inbound
                 .recv_timeout(Duration::from_secs(5))
@@ -896,7 +913,17 @@ mod tests {
         }
 
         fn close(&mut self) -> Result<(), TransportError> {
-            Ok(())
+            self.control
+                .close_calls
+                .set(self.control.close_calls.get() + 1);
+
+            let remaining = self.control.close_failures.get();
+            if remaining > 0 {
+                self.control.close_failures.set(remaining - 1);
+                Err(TransportError::IoFailure)
+            } else {
+                Ok(())
+            }
         }
     }
 
@@ -1050,9 +1077,11 @@ mod tests {
 
         to_responder_tx.send(encoded_hello).unwrap();
 
+        let transport_control = InboundTransportControl::default();
         let transport = DuplexTransportProbe {
             inbound: to_responder_rx,
             outbound: to_initiator_tx,
+            control: transport_control.clone(),
         };
 
         let mut manager = SecureConnectionManager::new(
@@ -1142,6 +1171,29 @@ mod tests {
 
             assert_eq!(responder_state, SecuritySessionStateV2::Active);
 
+            let oversized = vec![
+                0u8;
+                byngonet_security::application_wire_v2::MAX_APPLICATION_PLAINTEXT_V2_SIZE
+                    + 1
+            ];
+
+            let oversized_result = manager.send_application_message(
+                connection_id,
+                0x1001,
+                &oversized,
+                Instant::now() + Duration::from_secs(5),
+            );
+
+            assert!(matches!(
+                oversized_result,
+                Err(SecureConnectionManagerError::ApplicationMessageTooLarge { .. })
+            ));
+            assert_eq!(
+                manager.connection_state(connection_id),
+                Some(ManagedConnectionStateV2::Active),
+                "oversized payload must not quarantine an active connection"
+            );
+
             // Send through the public manager API after both sessions activate.
             manager
                 .send_application_message(
@@ -1174,6 +1226,36 @@ mod tests {
             manager.connection_state(connection_id),
             Some(ManagedConnectionStateV2::Active)
         );
+
+        // A transport send failure after encryption must quarantine the session.
+        // A failed close must retain it until the explicit retry succeeds.
+        transport_control.send_failures.set(1);
+        transport_control.close_failures.set(1);
+
+        let send_result = manager.send_application_message(
+            connection_id,
+            0x3003,
+            b"trigger transport failure",
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        assert!(send_result.is_err());
+        assert_eq!(
+            manager.connection_state(connection_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.security_session_state(connection_id),
+            Some(SecuritySessionStateV2::Closed)
+        );
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(transport_control.close_calls.get(), 1);
+
+        manager.retry_quarantined_close(connection_id).unwrap();
+
+        assert_eq!(transport_control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(connection_id), None);
     }
 
     #[test]
@@ -1480,5 +1562,133 @@ mod tests {
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.connection_state(id), None);
         assert_eq!(manager.security_session_state(id), None);
+    }
+
+    #[test]
+    fn quarantines_active_connection_after_application_receive_failure() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let responder_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let initiator_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(initiator_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let mut initiator = SecuritySessionV2::start_initiator(
+            &initiator_identity,
+            responder_identity.statement().clone(),
+        )
+        .unwrap();
+
+        let hello_outbound = initiator
+            .take_outbound()
+            .unwrap()
+            .expect("initiator should queue hello");
+        let (hello_token, hello) = hello_outbound.into_parts();
+        let encoded_hello = encode_security_message_v2(&hello).unwrap();
+        initiator.confirm_outbound_submission(hello_token).unwrap();
+
+        let (to_responder_tx, to_responder_rx) = mpsc::channel::<Vec<u8>>();
+        let (to_initiator_tx, to_initiator_rx) = mpsc::channel::<Vec<u8>>();
+        to_responder_tx.send(encoded_hello).unwrap();
+
+        let control = InboundTransportControl::default();
+        let transport = DuplexTransportProbe {
+            inbound: to_responder_rx,
+            outbound: to_initiator_tx,
+            control: control.clone(),
+        };
+
+        let mut manager = SecureConnectionManager::new(
+            &responder_identity,
+            &trust_store,
+            inbound_test_coordinator(),
+        );
+
+        let connection_id = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5))
+            .unwrap();
+
+        let peer_state = std::thread::scope(|scope| {
+            let peer = scope.spawn(move || {
+                let mut initiator = initiator;
+
+                while let Ok(encoded) = to_initiator_rx.recv() {
+                    let message = decode_security_message_v2(&encoded).unwrap();
+                    initiator.accept_message(message).unwrap();
+
+                    loop {
+                        let Some(outbound) = initiator.take_outbound().unwrap() else {
+                            break;
+                        };
+
+                        let (token, message) = outbound.into_parts();
+                        let encoded = encode_security_message_v2(&message).unwrap();
+
+                        to_responder_tx.send(encoded).unwrap();
+                        initiator.confirm_outbound_submission(token).unwrap();
+                    }
+
+                    if initiator.state() == SecuritySessionStateV2::Active {
+                        break;
+                    }
+                }
+
+                initiator.state()
+            });
+
+            let mut state = SecuritySessionStateV2::Handshake;
+
+            for _ in 0..6 {
+                state = manager
+                    .drive_handshake_step(connection_id, Instant::now() + Duration::from_secs(5))
+                    .unwrap();
+
+                if state == SecuritySessionStateV2::Active {
+                    break;
+                }
+            }
+
+            assert_eq!(state, SecuritySessionStateV2::Active);
+            peer.join().expect("initiator peer thread should complete")
+        });
+
+        assert_eq!(peer_state, SecuritySessionStateV2::Active);
+        assert_eq!(
+            manager.connection_state(connection_id),
+            Some(ManagedConnectionStateV2::Active)
+        );
+
+        let receive_calls_before_failure = control.receive_calls.get();
+        control.receive_failures.set(1);
+        control.close_failures.set(1);
+
+        let result = manager
+            .receive_application_message(connection_id, Instant::now() + Duration::from_secs(5));
+
+        assert!(result.is_err());
+        assert_eq!(
+            control.receive_calls.get(),
+            receive_calls_before_failure + 1
+        );
+        assert_eq!(
+            manager.connection_state(connection_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.security_session_state(connection_id),
+            Some(SecuritySessionStateV2::Closed)
+        );
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(control.close_calls.get(), 1);
+
+        manager.retry_quarantined_close(connection_id).unwrap();
+
+        assert_eq!(control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(connection_id), None);
+        assert_eq!(manager.security_session_state(connection_id), None);
     }
 }
