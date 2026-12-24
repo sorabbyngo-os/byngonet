@@ -27,6 +27,7 @@ pub mod security_session_v2;
 pub mod session;
 pub mod session_v2;
 pub mod storage_key;
+pub mod application_wire_v2;
 pub mod wire_v2;
 
 #[cfg(target_os = "linux")]
