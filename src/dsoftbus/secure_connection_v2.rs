@@ -10,6 +10,10 @@ use std::time::Instant;
 
 use byngonet_security::{
     NodeIdV2, PeerTrustStoreError, PeerTrustStoreV2, PersistentIdentityV2,
+    application_wire_v2::{
+        ApplicationWireCodecError, MAX_APPLICATION_PLAINTEXT_V2_SIZE,
+        decode_application_message_v2, encode_application_message_v2,
+    },
     handshake_v2::HandshakeHelloV2,
     security_session_v2::SecurityMessageV2,
     wire_v2::{WireCodecError, decode_security_message_v2, encode_security_message_v2},
@@ -43,6 +47,9 @@ pub enum SecureConnectionManagerError {
     PeerTrustStore(PeerTrustStoreError),
     SecuritySession(SecuritySessionErrorV2),
     WireCodec(WireCodecError),
+    ApplicationWireCodec(ApplicationWireCodecError),
+    ApplicationMessageTooLarge { length: usize, maximum: usize },
+    ConnectionNotActive(ConnectionId),
     PeerNotPaired(NodeIdV2),
     InvalidInboundHandshakeMessage,
     ConnectionNotManaged(ConnectionId),
@@ -60,6 +67,18 @@ impl fmt::Display for SecureConnectionManagerError {
             Self::PeerTrustStore(error) => write!(f, "peer trust store error: {error}"),
             Self::SecuritySession(error) => write!(f, "security session error: {error}"),
             Self::WireCodec(error) => write!(f, "security wire codec error: {error}"),
+            Self::ApplicationWireCodec(error) => {
+                write!(f, "application wire codec error: {error}")
+            }
+            Self::ApplicationMessageTooLarge { length, maximum } => {
+                write!(
+                    f,
+                    "application plaintext length {length} exceeds maximum {maximum}"
+                )
+            }
+            Self::ConnectionNotActive(id) => {
+                write!(f, "connection {id:?} is not active for application data")
+            }
             Self::PeerNotPaired(node_id) => {
                 write!(f, "peer {node_id:?} has no active approved pairing")
             }
@@ -143,6 +162,12 @@ pub struct SecureConnectionManager<'a> {
 impl From<WireCodecError> for SecureConnectionManagerError {
     fn from(error: WireCodecError) -> Self {
         Self::WireCodec(error)
+    }
+}
+
+impl From<ApplicationWireCodecError> for SecureConnectionManagerError {
+    fn from(error: ApplicationWireCodecError) -> Self {
+        Self::ApplicationWireCodec(error)
     }
 }
 
@@ -252,9 +277,9 @@ impl<'a> SecureConnectionManager<'a> {
 
         let result = (|| {
             let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
-            let length =
-                self.coordinator
-                    .receive_security_message(connection_id, &mut buffer, deadline)?;
+            let length = self
+                .coordinator
+                .receive_message(connection_id, &mut buffer, deadline)?;
             let message = decode_security_message_v2(&buffer[..length])?;
 
             let hello: HandshakeHelloV2 = match message {
@@ -362,9 +387,9 @@ impl<'a> SecureConnectionManager<'a> {
                     }
                 };
 
-                if let Err(error) =
-                    self.coordinator
-                        .send_security_message(connection_id, &encoded, deadline)
+                if let Err(error) = self
+                    .coordinator
+                    .send_message(connection_id, &encoded, deadline)
                 {
                     if let Some(c) = self.connections.get_mut(&connection_id) {
                         let _ = c.session.fail_outbound_submission(token);
@@ -395,9 +420,9 @@ impl<'a> SecureConnectionManager<'a> {
             }
 
             let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
-            let length =
-                self.coordinator
-                    .receive_security_message(connection_id, &mut buffer, deadline)?;
+            let length = self
+                .coordinator
+                .receive_message(connection_id, &mut buffer, deadline)?;
             let message = decode_security_message_v2(&buffer[..length])?;
 
             let managed = self.connections.get_mut(&connection_id).ok_or(
@@ -422,6 +447,122 @@ impl<'a> SecureConnectionManager<'a> {
         }
 
         result
+    }
+
+    /// Send one authenticated application message over an active connection.
+    ///
+    /// Oversized plaintext is rejected before encryption. Once encryption has
+    /// been attempted, any error quarantines the connection because the
+    /// application send sequence must never be reused.
+    pub fn send_application_message(
+        &mut self,
+        connection_id: ConnectionId,
+        message_type: u16,
+        plaintext: &[u8],
+        deadline: Instant,
+    ) -> Result<(), SecureConnectionManagerError> {
+        self.ensure_application_connection_active(connection_id)?;
+
+        if plaintext.len() > MAX_APPLICATION_PLAINTEXT_V2_SIZE {
+            return Err(SecureConnectionManagerError::ApplicationMessageTooLarge {
+                length: plaintext.len(),
+                maximum: MAX_APPLICATION_PLAINTEXT_V2_SIZE,
+            });
+        }
+
+        let result = (|| {
+            let message = self
+                .connections
+                .get_mut(&connection_id)
+                .ok_or(SecureConnectionManagerError::ConnectionNotManaged(
+                    connection_id,
+                ))?
+                .session
+                .encrypt_application_message(message_type, plaintext)?;
+
+            let encoded = encode_application_message_v2(&message)?;
+            self.coordinator
+                .send_message(connection_id, &encoded, deadline)?;
+
+            Ok(())
+        })();
+
+        if result.is_err() {
+            self.quarantine_and_close(connection_id);
+        }
+
+        result
+    }
+
+    /// Receive and authenticate one application message from an active connection.
+    ///
+    /// Transport, decoding, and authentication failures quarantine the
+    /// connection. A failed transport close remains available for retry.
+    pub fn receive_application_message(
+        &mut self,
+        connection_id: ConnectionId,
+        deadline: Instant,
+    ) -> Result<(u16, Vec<u8>), SecureConnectionManagerError> {
+        self.ensure_application_connection_active(connection_id)?;
+
+        let result = (|| {
+            let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+
+            let length = self
+                .coordinator
+                .receive_message(connection_id, &mut buffer, deadline)?;
+
+            let message = decode_application_message_v2(&buffer[..length])?;
+
+            let managed = self.connections.get_mut(&connection_id).ok_or(
+                SecureConnectionManagerError::ConnectionNotManaged(connection_id),
+            )?;
+
+            Ok(managed.session.decrypt_application_message(&message)?)
+        })();
+
+        if result.is_err() {
+            self.quarantine_and_close(connection_id);
+        }
+
+        result
+    }
+
+    fn ensure_application_connection_active(
+        &self,
+        connection_id: ConnectionId,
+    ) -> Result<(), SecureConnectionManagerError> {
+        let managed = self.connections.get(&connection_id).ok_or(
+            SecureConnectionManagerError::ConnectionNotManaged(connection_id),
+        )?;
+
+        if managed.quarantined {
+            return Err(SecureConnectionManagerError::ConnectionQuarantined(
+                connection_id,
+            ));
+        }
+
+        if managed.session.state() != SecuritySessionStateV2::Active {
+            return Err(SecureConnectionManagerError::ConnectionNotActive(
+                connection_id,
+            ));
+        }
+
+        Ok(())
+    }
+
+    fn quarantine_and_close(&mut self, connection_id: ConnectionId) {
+        let should_close = if let Some(managed) = self.connections.get_mut(&connection_id) {
+            managed.quarantined = true;
+            managed.session.close();
+            true
+        } else {
+            false
+        };
+
+        if should_close && self.coordinator.close_connection(connection_id).is_ok() {
+            self.connections.remove(&connection_id);
+        }
     }
 
     /// Return the public lifecycle state of a managed connection.
@@ -876,7 +1017,7 @@ mod tests {
     }
 
     #[test]
-    fn completes_inbound_responder_handshake_with_approved_peer() {
+    fn completes_inbound_handshake_and_exchanges_application_messages() {
         let directory = TestDirectory::new();
         let provider = Arc::new(MemoryProvider::new());
         let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
@@ -904,8 +1045,6 @@ mod tests {
         let encoded_hello = encode_security_message_v2(&hello).unwrap();
         initiator.confirm_outbound_submission(hello_token).unwrap();
 
-        // The two channels model a duplex transport:
-        // responder -> initiator, and initiator -> responder.
         let (to_responder_tx, to_responder_rx) = mpsc::channel::<Vec<u8>>();
         let (to_initiator_tx, to_initiator_rx) = mpsc::channel::<Vec<u8>>();
 
@@ -931,7 +1070,7 @@ mod tests {
             Some(SecuritySessionStateV2::Handshake)
         );
 
-        let initiator_state = std::thread::scope(|scope| {
+        let peer = std::thread::scope(|scope| {
             let peer = scope.spawn(move || {
                 let mut initiator = initiator;
 
@@ -956,7 +1095,37 @@ mod tests {
                     }
                 }
 
-                initiator.state()
+                assert_eq!(initiator.state(), SecuritySessionStateV2::Active);
+
+                // Receive and authenticate the manager's application message.
+                let encoded_application = to_initiator_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("manager should send an application record");
+
+                let application_message =
+                    byngonet_security::application_wire_v2::decode_application_message_v2(
+                        &encoded_application,
+                    )
+                    .expect("decode manager application record");
+
+                let received = initiator
+                    .decrypt_application_message(&application_message)
+                    .expect("authenticate and decrypt manager application message");
+
+                // Send an authenticated application reply.
+                let reply = initiator
+                    .encrypt_application_message(0x2002, b"reply from initiator")
+                    .expect("encrypt initiator application reply");
+
+                let encoded_reply =
+                    byngonet_security::application_wire_v2::encode_application_message_v2(&reply)
+                        .expect("encode initiator application reply");
+
+                to_responder_tx
+                    .send(encoded_reply)
+                    .expect("send initiator application reply");
+
+                (initiator.state(), received)
             });
 
             let mut responder_state = SecuritySessionStateV2::Handshake;
@@ -973,10 +1142,30 @@ mod tests {
 
             assert_eq!(responder_state, SecuritySessionStateV2::Active);
 
+            // Send through the public manager API after both sessions activate.
+            manager
+                .send_application_message(
+                    connection_id,
+                    0x1001,
+                    b"hello from responder",
+                    Instant::now() + Duration::from_secs(5),
+                )
+                .expect("manager should send application message");
+
             peer.join().expect("initiator peer thread should complete")
         });
 
-        assert_eq!(initiator_state, SecuritySessionStateV2::Active);
+        assert_eq!(peer.0, SecuritySessionStateV2::Active);
+        assert_eq!(peer.1.0, 0x1001);
+        assert_eq!(peer.1.1, b"hello from responder");
+
+        let reply = manager
+            .receive_application_message(connection_id, Instant::now() + Duration::from_secs(5))
+            .expect("manager should receive authenticated application reply");
+
+        assert_eq!(reply.0, 0x2002);
+        assert_eq!(reply.1, b"reply from initiator");
+
         assert_eq!(
             manager.security_session_state(connection_id),
             Some(SecuritySessionStateV2::Active)

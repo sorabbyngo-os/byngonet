@@ -697,7 +697,7 @@ impl DiscoveryCoordinator {
     /// Submit one complete encoded V2 security message through a private transport.
     ///
     /// A successful result confirms local transport submission only.
-    pub(crate) fn send_security_message(
+    pub(crate) fn send_message(
         &mut self,
         connection_id: ConnectionId,
         message: &[u8],
@@ -735,7 +735,7 @@ impl DiscoveryCoordinator {
     ///
     /// Zero-length and oversized results are rejected. The transport remains
     /// tracked after I/O errors so the secure manager can close or quarantine it.
-    pub(crate) fn receive_security_message(
+    pub(crate) fn receive_message(
         &mut self,
         connection_id: ConnectionId,
         buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
@@ -1725,7 +1725,7 @@ mod tests {
 
         let message = [0x02, 0x01, 0xAA, 0xBB];
         coordinator
-            .send_security_message(connection, &message, deadline)
+            .send_message(connection, &message, deadline)
             .unwrap();
 
         assert_eq!(&*control.sent_messages.borrow(), &[message.to_vec()]);
@@ -1742,7 +1742,7 @@ mod tests {
         let expired_deadline = now.checked_sub(Duration::from_secs(1)).unwrap();
 
         assert_eq!(
-            coordinator.send_security_message(connection, &[0x02, 0x01], expired_deadline),
+            coordinator.send_message(connection, &[0x02, 0x01], expired_deadline),
             Err(CoordinatorError::InvalidConnectionDeadline)
         );
 
@@ -1759,7 +1759,7 @@ mod tests {
             .unwrap();
 
         assert_eq!(
-            coordinator.send_security_message(connection, &[], deadline),
+            coordinator.send_message(connection, &[], deadline),
             Err(CoordinatorError::InvalidOutboundMessageLength {
                 connection_id: connection,
                 length: 0,
@@ -1768,7 +1768,7 @@ mod tests {
 
         let oversized = vec![0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE + 1];
         assert_eq!(
-            coordinator.send_security_message(connection, &oversized, deadline),
+            coordinator.send_message(connection, &oversized, deadline),
             Err(CoordinatorError::InvalidOutboundMessageLength {
                 connection_id: connection,
                 length: oversized.len(),
@@ -1791,7 +1791,7 @@ mod tests {
 
         let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
         let length = coordinator
-            .receive_security_message(connection, &mut buffer, deadline)
+            .receive_message(connection, &mut buffer, deadline)
             .unwrap();
 
         assert_eq!(length, 4);
@@ -1811,7 +1811,7 @@ mod tests {
         let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
 
         assert_eq!(
-            coordinator.receive_security_message(connection, &mut buffer, expired_deadline),
+            coordinator.receive_message(connection, &mut buffer, expired_deadline),
             Err(CoordinatorError::InvalidConnectionDeadline)
         );
 
@@ -1829,7 +1829,7 @@ mod tests {
 
         control.send_error.set(Some(TransportError::IoFailure));
         assert_eq!(
-            coordinator.send_security_message(connection, &[0x02, 0x01], deadline),
+            coordinator.send_message(connection, &[0x02, 0x01], deadline),
             Err(CoordinatorError::ConnectionSendFailed {
                 connection_id: connection,
                 error: TransportError::IoFailure,
@@ -1839,7 +1839,7 @@ mod tests {
         control.receive_error.set(Some(TransportError::Timeout));
         let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
         assert_eq!(
-            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            coordinator.receive_message(connection, &mut buffer, deadline),
             Err(CoordinatorError::ConnectionReceiveFailed {
                 connection_id: connection,
                 error: TransportError::Timeout,
@@ -1862,7 +1862,7 @@ mod tests {
 
         control.reported_receive_length.set(Some(0));
         assert_eq!(
-            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            coordinator.receive_message(connection, &mut buffer, deadline),
             Err(CoordinatorError::InvalidReceivedMessageLength {
                 connection_id: connection,
                 length: 0,
@@ -1872,7 +1872,7 @@ mod tests {
         let invalid_length = buffer.len() + 1;
         control.reported_receive_length.set(Some(invalid_length));
         assert_eq!(
-            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            coordinator.receive_message(connection, &mut buffer, deadline),
             Err(CoordinatorError::InvalidReceivedMessageLength {
                 connection_id: connection,
                 length: invalid_length,
@@ -1894,11 +1894,11 @@ mod tests {
         let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
 
         assert_eq!(
-            coordinator.send_security_message(connection, &[0x02, 0x01], deadline),
+            coordinator.send_message(connection, &[0x02, 0x01], deadline),
             Err(CoordinatorError::ConnectionNotFound(connection))
         );
         assert_eq!(
-            coordinator.receive_security_message(connection, &mut buffer, deadline),
+            coordinator.receive_message(connection, &mut buffer, deadline),
             Err(CoordinatorError::ConnectionNotFound(connection))
         );
     }
