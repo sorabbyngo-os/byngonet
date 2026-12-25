@@ -756,7 +756,11 @@ mod tests {
             CandidateBackendId::new(7)
         }
 
-        fn start(&mut self, _config: DiscoverySessionConfig) -> Result<(), BackendError> {
+        fn start(
+            &mut self,
+            _config: DiscoverySessionConfig,
+            _context: crate::dsoftbus::discovery_backend_v2::DiscoveryBackendContext,
+        ) -> Result<(), BackendError> {
             Ok(())
         }
 

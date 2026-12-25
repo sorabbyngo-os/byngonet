@@ -5,7 +5,7 @@
 //! through discovery events.
 
 use std::fmt;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::discovery_v2::CandidateBackendId;
 
@@ -28,6 +28,38 @@ impl DiscoverySessionConfig {
 
     pub const fn max_events_per_poll(&self) -> usize {
         self.max_events_per_poll
+    }
+}
+
+/// Authoritative resource and timing limits for one discovery session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DiscoveryBackendContext {
+    session_started_at: Instant,
+    candidate_ttl: Duration,
+    max_candidates: usize,
+}
+
+impl DiscoveryBackendContext {
+    pub(crate) const fn new(
+        session_started_at: Instant,
+        candidate_ttl: Duration,
+        max_candidates: usize,
+    ) -> Self {
+        Self {
+            session_started_at,
+            candidate_ttl,
+            max_candidates,
+        }
+    }
+
+    pub const fn session_started_at(&self) -> Instant {
+        self.session_started_at
+    }
+    pub const fn candidate_ttl(&self) -> Duration {
+        self.candidate_ttl
+    }
+    pub const fn max_candidates(&self) -> usize {
+        self.max_candidates
     }
 }
 
@@ -210,7 +242,11 @@ impl<'a> DiscoveryEventSink<'a> {
 pub trait DiscoveryBackend {
     fn backend_id(&self) -> CandidateBackendId;
 
-    fn start(&mut self, config: DiscoverySessionConfig) -> Result<(), BackendError>;
+    fn start(
+        &mut self,
+        config: DiscoverySessionConfig,
+        context: DiscoveryBackendContext,
+    ) -> Result<(), BackendError>;
 
     fn poll(
         &mut self,

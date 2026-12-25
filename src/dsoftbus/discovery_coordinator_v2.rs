@@ -11,8 +11,8 @@ use super::connector_v2::{
     CandidateConnector, ConnectedTransport, ConnectionId, ConnectorError, TransportError,
 };
 use super::discovery_backend_v2::{
-    BackendCandidateHandle, BackendError, BackendEvent, DiscoveryBackend, DiscoveryEventSink,
-    DiscoverySessionConfig,
+    BackendCandidateHandle, BackendError, BackendEvent, DiscoveryBackend, DiscoveryBackendContext,
+    DiscoveryEventSink, DiscoverySessionConfig,
 };
 use super::discovery_v2::{
     CandidateBackendId, CandidateId, CandidateSourceId, DiscoveryController, DiscoveryError,
@@ -419,10 +419,19 @@ impl DiscoveryCoordinator {
             entry.last_observed_at = None;
         }
 
+        let backend_context = DiscoveryBackendContext::new(
+            now,
+            self.limits.candidate_ttl(),
+            self.limits.max_candidates(),
+        );
+
         for index in 0..self.backends.len() {
             let backend_id = self.backends[index].backend.backend_id();
 
-            if let Err(error) = self.backends[index].backend.start(self.session_config) {
+            if let Err(error) = self.backends[index]
+                .backend
+                .start(self.session_config, backend_context)
+            {
                 let mut cleanup_failures = 0;
 
                 // A failed start may still have partially activated resources.
@@ -951,6 +960,7 @@ mod tests {
         emit_future_timestamp: bool,
         handle_value: u128,
         fail_stop: Rc<Cell<bool>>,
+        received_context: Rc<RefCell<Option<DiscoveryBackendContext>>>,
     }
 
     impl BackendProbe {
@@ -965,6 +975,7 @@ mod tests {
                 emit_future_timestamp: false,
                 handle_value: 100,
                 fail_stop: Rc::new(Cell::new(false)),
+                received_context: Rc::new(RefCell::new(None)),
             }
         }
 
@@ -1001,7 +1012,12 @@ mod tests {
             self.id
         }
 
-        fn start(&mut self, _config: DiscoverySessionConfig) -> Result<(), BackendError> {
+        fn start(
+            &mut self,
+            _config: DiscoverySessionConfig,
+            context: DiscoveryBackendContext,
+        ) -> Result<(), BackendError> {
+            *self.received_context.borrow_mut() = Some(context);
             self.events.borrow_mut().push((self.raw_id, "start"));
             if self.fail_start {
                 Err(BackendError::BackendFailure)
@@ -1441,6 +1457,27 @@ mod tests {
             *events.borrow(),
             vec![(1, "start"), (2, "start"), (2, "stop"), (1, "stop")]
         );
+    }
+
+    #[test]
+    fn backend_receives_discovery_session_context() {
+        let limits =
+            DiscoveryLimits::new(Duration::from_secs(23), Duration::from_secs(7), 5).unwrap();
+        let mut coordinator =
+            DiscoveryCoordinator::new(limits, DiscoverySessionConfig::new(16).unwrap(), 1).unwrap();
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = BackendProbe::new(1, events);
+        let received_context = backend.received_context.clone();
+        coordinator.register_backend(backend).unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+
+        let context = received_context.borrow();
+        let context = context.as_ref().expect("backend should receive context");
+        assert_eq!(context.session_started_at(), now);
+        assert_eq!(context.candidate_ttl(), Duration::from_secs(7));
+        assert_eq!(context.max_candidates(), 5);
     }
 
     #[test]
