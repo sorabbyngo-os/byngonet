@@ -135,8 +135,13 @@ impl<E> CandidateRegistry<E> {
         state.context = None;
         state.last_now = None;
 
-        for (_, entry) in state.entries.drain() {
-            Self::invalidate(&entry.cell)?;
+        let handles: Vec<_> = state.entries.keys().copied().collect();
+
+        for handle in handles {
+            if let Some(entry) = state.entries.get(&handle) {
+                Self::invalidate(&entry.cell)?;
+            }
+            state.entries.remove(&handle);
         }
 
         state.generation = generation;
@@ -259,8 +264,9 @@ impl<E> CandidateRegistry<E> {
             return Ok(false);
         }
 
-        if let Some(entry) = state.entries.remove(&handle) {
+        if let Some(entry) = state.entries.get(&handle) {
             Self::invalidate(&entry.cell)?;
+            state.entries.remove(&handle);
             Ok(true)
         } else {
             Ok(false)
@@ -274,8 +280,13 @@ impl<E> CandidateRegistry<E> {
         state.context = None;
         state.last_now = None;
 
-        for (_, entry) in state.entries.drain() {
-            Self::invalidate(&entry.cell)?;
+        let handles: Vec<_> = state.entries.keys().copied().collect();
+
+        for handle in handles {
+            if let Some(entry) = state.entries.get(&handle) {
+                Self::invalidate(&entry.cell)?;
+            }
+            state.entries.remove(&handle);
         }
 
         Ok(())
@@ -300,10 +311,15 @@ impl<E> CandidateRegistry<E> {
     }
 
     fn invalidate(cell: &EndpointCell<E>) -> Result<(), CandidateRegistryError> {
-        let mut endpoint = cell
-            .endpoint
-            .lock()
-            .map_err(|_| CandidateRegistryError::LockPoisoned)?;
+        let mut endpoint = match cell.endpoint.lock() {
+            Ok(endpoint) => endpoint,
+            Err(poisoned) => {
+                let endpoint = poisoned.into_inner();
+                cell.endpoint.clear_poison();
+                endpoint
+            }
+        };
+
         *endpoint = None;
         Ok(())
     }
@@ -319,9 +335,10 @@ impl<E> CandidateRegistry<E> {
             .collect();
 
         for handle in expired {
-            if let Some(entry) = state.entries.remove(&handle) {
+            if let Some(entry) = state.entries.get(&handle) {
                 Self::invalidate(&entry.cell)?;
             }
+            state.entries.remove(&handle);
         }
 
         Ok(())
@@ -619,6 +636,32 @@ mod tests {
     }
 
     #[test]
+    fn cleanup_recovers_poisoned_endpoint_mutex() {
+        let start = Instant::now();
+        let registry = registry();
+        registry
+            .begin_session(context(start, Duration::from_secs(10), 2))
+            .unwrap();
+
+        let handle = registry
+            .insert("endpoint".to_owned(), start, start)
+            .unwrap();
+        let lease = registry.resolve(handle, start).unwrap();
+
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = lease.with_endpoint(start, |_| {
+                panic!("poison endpoint mutex");
+            });
+        }));
+        assert!(result.is_err());
+
+        assert!(registry.remove(handle).unwrap());
+        assert_eq!(
+            lease.with_endpoint(start, |endpoint| endpoint.len()),
+            Err(CandidateRegistryError::CandidateUnavailable)
+        );
+    }
+
     fn generation_rejects_same_value_from_previous_session() {
         let start = Instant::now();
         let registry = registry();
