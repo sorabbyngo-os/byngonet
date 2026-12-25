@@ -1433,6 +1433,31 @@ mod tests {
     }
 
     #[test]
+    fn start_passes_authoritative_context_to_backend() {
+        let mut coordinator = coordinator(1);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = BackendProbe::new(1, events);
+        let received_context = backend.received_context.clone();
+
+        coordinator.register_backend(backend).unwrap();
+
+        let started_at = Instant::now();
+        coordinator.start(started_at).unwrap();
+
+        let context = received_context
+            .borrow()
+            .as_ref()
+            .copied()
+            .expect("backend should receive discovery context");
+
+        assert_eq!(context.session_started_at(), started_at);
+        assert_eq!(context.candidate_ttl(), Duration::from_secs(10));
+        assert_eq!(context.max_candidates(), 8);
+
+        coordinator.stop().unwrap();
+    }
+
+    #[test]
     fn start_and_stop_follow_explicit_lifecycle() {
         let mut coordinator = coordinator(2);
         let events = Rc::new(RefCell::new(Vec::new()));
