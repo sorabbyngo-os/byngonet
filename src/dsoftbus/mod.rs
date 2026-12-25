@@ -5,6 +5,7 @@ pub mod connector_v2;
 pub mod discovery_backend_v2;
 pub mod discovery_coordinator_v2;
 pub mod discovery_v2;
+pub mod explicit_address_backend_v2;
 pub mod secure_connection_v2;
 pub mod security_session_v2;
 
