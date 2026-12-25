@@ -72,11 +72,30 @@ impl DiscoveryBackendContext {
 pub struct BackendCandidateHandle {
     backend_id: CandidateBackendId,
     value: u128,
+    session_generation: u64,
 }
 
 impl BackendCandidateHandle {
+    /// Creates an unscoped handle for compatibility and isolated tests.
+    /// Production registries must issue handles with `new_scoped`.
     pub const fn new(backend_id: CandidateBackendId, value: u128) -> Self {
-        Self { backend_id, value }
+        Self {
+            backend_id,
+            value,
+            session_generation: 0,
+        }
+    }
+
+    pub(crate) const fn new_scoped(
+        backend_id: CandidateBackendId,
+        value: u128,
+        session_generation: u64,
+    ) -> Self {
+        Self {
+            backend_id,
+            value,
+            session_generation,
+        }
     }
 
     pub const fn backend_id(&self) -> CandidateBackendId {
@@ -87,6 +106,10 @@ impl BackendCandidateHandle {
     /// information and is meaningful only to its originating backend.
     pub const fn value(&self) -> u128 {
         self.value
+    }
+
+    pub(crate) const fn session_generation(&self) -> u64 {
+        self.session_generation
     }
 }
 
