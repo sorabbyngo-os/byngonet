@@ -661,6 +661,149 @@ impl<'a> SecureConnectionManager<'a> {
 mod tests {
     use super::*;
 
+    use std::io::{Read, Write};
+    use std::net::{Shutdown, TcpListener, TcpStream};
+
+    use super::super::explicit_address_backend_v2::ExplicitAddressBackendV2;
+    use super::super::tcp_tls_connector_v2::TcpTlsConnectorV2;
+
+    struct TlsServerTransport {
+        tls: rustls::StreamOwned<rustls::ServerConnection, TcpStream>,
+        closed: bool,
+    }
+
+    impl TlsServerTransport {
+        fn timeout_error(error: std::io::Error) -> TransportError {
+            match error.kind() {
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+                    TransportError::Timeout
+                }
+                std::io::ErrorKind::UnexpectedEof => TransportError::InvalidMessageBoundary,
+                _ => TransportError::IoFailure,
+            }
+        }
+
+        fn set_read_deadline(&self, deadline: Instant) -> Result<(), TransportError> {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(TransportError::Timeout)?;
+
+            self.tls
+                .sock
+                .set_read_timeout(Some(remaining))
+                .map_err(|_| TransportError::IoFailure)
+        }
+
+        fn set_write_deadline(&self, deadline: Instant) -> Result<(), TransportError> {
+            let remaining = deadline
+                .checked_duration_since(Instant::now())
+                .filter(|duration| !duration.is_zero())
+                .ok_or(TransportError::Timeout)?;
+
+            self.tls
+                .sock
+                .set_write_timeout(Some(remaining))
+                .map_err(|_| TransportError::IoFailure)
+        }
+    }
+
+    impl ConnectedTransport for TlsServerTransport {
+        fn send_message(
+            &mut self,
+            message: &[u8],
+            deadline: Instant,
+        ) -> Result<(), TransportError> {
+            if self.closed {
+                return Err(TransportError::Closed);
+            }
+            if message.is_empty() {
+                return Err(TransportError::InvalidMessageBoundary);
+            }
+            if message.len() > byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE {
+                return Err(TransportError::MessageTooLarge);
+            }
+
+            let result = (|| {
+                self.set_write_deadline(deadline)?;
+
+                let mut frame = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE + 2];
+                frame[..2].copy_from_slice(&(message.len() as u16).to_be_bytes());
+                frame[2..2 + message.len()].copy_from_slice(message);
+
+                self.tls
+                    .write_all(&frame[..2 + message.len()])
+                    .map_err(Self::timeout_error)?;
+                self.tls.flush().map_err(Self::timeout_error)?;
+
+                Ok(())
+            })();
+
+            if result.is_err() {
+                let _ = self.close();
+            }
+
+            result
+        }
+
+        fn receive_message(
+            &mut self,
+            buffer: &mut [u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE],
+            deadline: Instant,
+        ) -> Result<usize, TransportError> {
+            if self.closed {
+                return Err(TransportError::Closed);
+            }
+
+            let result = (|| {
+                self.set_read_deadline(deadline)?;
+
+                let mut header = [0u8; 2];
+                self.tls
+                    .read_exact(&mut header)
+                    .map_err(Self::timeout_error)?;
+
+                let length = usize::from(u16::from_be_bytes(header));
+                if length == 0 {
+                    return Err(TransportError::InvalidMessageBoundary);
+                }
+                if length > buffer.len() {
+                    return Err(TransportError::MessageTooLarge);
+                }
+
+                self.set_read_deadline(deadline)?;
+                self.tls
+                    .read_exact(&mut buffer[..length])
+                    .map_err(Self::timeout_error)?;
+
+                if self.tls.conn.protocol_version() != Some(rustls::ProtocolVersion::TLSv1_3)
+                    || self.tls.conn.alpn_protocol() != Some(b"byngonet/2".as_slice())
+                {
+                    return Err(TransportError::ProtocolFailure);
+                }
+
+                Ok(length)
+            })();
+
+            if result.is_err() {
+                let _ = self.close();
+            }
+
+            result
+        }
+
+        fn close(&mut self) -> Result<(), TransportError> {
+            if !self.closed {
+                self.closed = true;
+                self.tls
+                    .sock
+                    .shutdown(Shutdown::Both)
+                    .map_err(|_| TransportError::IoFailure)?;
+            }
+            Ok(())
+        }
+    }
+
     use std::fs;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -997,6 +1140,205 @@ mod tests {
             1,
         )
         .expect("create discovery coordinator")
+    }
+
+    #[test]
+    fn completes_paired_v2_handshake_over_tcp_tls_connector() {
+        let initiator_directory = TestDirectory::new();
+        let responder_directory = TestDirectory::new();
+
+        let initiator_trust =
+            PeerTrustStoreV2::open(initiator_directory.path(), Arc::new(MemoryProvider::new()))
+                .unwrap();
+
+        let responder_trust =
+            PeerTrustStoreV2::open(responder_directory.path(), Arc::new(MemoryProvider::new()))
+                .unwrap();
+
+        let initiator_identity = PersistentIdentityV2::generate(1_800_000_000_100).unwrap();
+        let responder_identity = PersistentIdentityV2::generate(1_800_000_000_101).unwrap();
+
+        initiator_trust
+            .approve(responder_identity.statement(), 1_800_000_000_102)
+            .unwrap();
+        responder_trust
+            .approve(initiator_identity.statement(), 1_800_000_000_103)
+            .unwrap();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate = rustls::pki_types::CertificateDer::from(
+            include_bytes!("../../tests/fixtures/tls-test-cert.der").to_vec(),
+        );
+        let private_key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(rustls::pki_types::PrivatePkcs8KeyDer::from(
+                include_bytes!("../../tests/fixtures/tls-test-key.der").to_vec(),
+            ));
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"byngonet/2".to_vec()];
+        let server_config = Arc::new(server_config);
+
+        std::thread::scope(|scope| {
+            let server = scope.spawn(|| {
+                let (socket, _) = listener.accept().unwrap();
+                socket.set_nodelay(true).unwrap();
+
+                let tls = rustls::StreamOwned::new(
+                    rustls::ServerConnection::new(Arc::clone(&server_config)).unwrap(),
+                    socket,
+                );
+
+                let transport = TlsServerTransport { tls, closed: false };
+
+                let mut manager = SecureConnectionManager::new(
+                    &responder_identity,
+                    &responder_trust,
+                    inbound_test_coordinator(),
+                );
+
+                let connection_id = manager
+                    .accept_inbound_transport(
+                        Box::new(transport),
+                        Instant::now() + Duration::from_secs(15),
+                    )
+                    .expect("accept TLS transport and authenticated V2 hello");
+
+                let mut state = SecuritySessionStateV2::Handshake;
+                for _ in 0..8 {
+                    state = manager
+                        .drive_handshake_step(
+                            connection_id,
+                            Instant::now() + Duration::from_secs(15),
+                        )
+                        .expect("advance responder V2 handshake");
+
+                    if state == SecuritySessionStateV2::Active {
+                        break;
+                    }
+                }
+
+                assert_eq!(state, SecuritySessionStateV2::Active);
+                assert_eq!(
+                    manager.connection_state(connection_id),
+                    Some(ManagedConnectionStateV2::Active)
+                );
+
+                let (message_type, plaintext) = manager
+                    .receive_application_message(
+                        connection_id,
+                        Instant::now() + Duration::from_secs(15),
+                    )
+                    .expect("receive authenticated initiator application message");
+
+                assert_eq!(message_type, 0x1001);
+                assert_eq!(plaintext, b"hello over authenticated TLS and V2");
+
+                manager
+                    .send_application_message(
+                        connection_id,
+                        0x2002,
+                        b"authenticated responder reply",
+                        Instant::now() + Duration::from_secs(15),
+                    )
+                    .expect("send authenticated responder reply");
+
+                manager.close_connection(connection_id).unwrap();
+                state
+            });
+
+            let backend_id = CandidateBackendId::new(0x84);
+            let backend = ExplicitAddressBackendV2::new(backend_id, vec![address]).unwrap();
+
+            let mut roots = rustls::RootCertStore::empty();
+            roots
+                .add(rustls::pki_types::CertificateDer::from(
+                    include_bytes!("../../tests/fixtures/tls-test-ca.der").to_vec(),
+                ))
+                .unwrap();
+
+            let connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
+
+            let coordinator = DiscoveryCoordinator::new_with_connection_limit(
+                DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8).unwrap(),
+                DiscoverySessionConfig::new(16).unwrap(),
+                1,
+                1,
+            )
+            .unwrap();
+
+            let mut manager =
+                SecureConnectionManager::new(&initiator_identity, &initiator_trust, coordinator);
+
+            manager.register_backend(backend).unwrap();
+            manager.register_connector(connector).unwrap();
+
+            let now = Instant::now();
+            manager.start(now).unwrap();
+            manager.poll(now).unwrap();
+
+            let candidates = manager.candidate_ids();
+            assert_eq!(candidates.len(), 1);
+
+            let connection_id = manager
+                .connect_paired_candidate(
+                    candidates[0],
+                    responder_identity.statement().node_id(),
+                    Instant::now(),
+                    Instant::now() + Duration::from_secs(15),
+                )
+                .expect("connect paired candidate using TLS 1.3");
+
+            let mut state = SecuritySessionStateV2::Handshake;
+            for _ in 0..8 {
+                state = manager
+                    .drive_handshake_step(connection_id, Instant::now() + Duration::from_secs(15))
+                    .expect("advance initiator V2 handshake");
+
+                if state == SecuritySessionStateV2::Active {
+                    break;
+                }
+            }
+
+            assert_eq!(state, SecuritySessionStateV2::Active);
+            assert_eq!(
+                manager.connection_state(connection_id),
+                Some(ManagedConnectionStateV2::Active)
+            );
+
+            manager
+                .send_application_message(
+                    connection_id,
+                    0x1001,
+                    b"hello over authenticated TLS and V2",
+                    Instant::now() + Duration::from_secs(15),
+                )
+                .expect("send authenticated initiator application message");
+
+            let (message_type, plaintext) = manager
+                .receive_application_message(
+                    connection_id,
+                    Instant::now() + Duration::from_secs(15),
+                )
+                .expect("receive authenticated responder application reply");
+
+            assert_eq!(message_type, 0x2002);
+            assert_eq!(plaintext, b"authenticated responder reply");
+
+            manager.close_connection(connection_id).unwrap();
+
+            assert_eq!(
+                server.join().expect("TLS responder thread should complete"),
+                SecuritySessionStateV2::Active
+            );
+        });
     }
 
     #[test]
