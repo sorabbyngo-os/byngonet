@@ -657,6 +657,167 @@ mod tests {
     }
 
     #[test]
+    fn rejects_tls_certificate_signed_by_untrusted_ca() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate = CertificateDer::from(
+            include_bytes!("../../tests/fixtures/tls-untrusted/server-cert.der").to_vec(),
+        );
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../tests/fixtures/tls-untrusted/server-key.der").to_vec(),
+        ));
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+        server_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+
+        let server_config = Arc::new(server_config);
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let connection = ServerConnection::new(server_config).unwrap();
+            let mut tls = StreamOwned::new(connection, socket);
+            let mut byte = [0_u8; 1];
+            let _ = tls.read(&mut byte);
+        });
+
+        let backend_id = CandidateBackendId::new(0x74);
+        let mut backend = ExplicitAddressBackendV2::new(backend_id, vec![address]).unwrap();
+
+        let started_at = Instant::now();
+        let context = super::super::discovery_backend_v2::DiscoveryBackendContext::new(
+            started_at,
+            Duration::from_secs(10),
+            1,
+        );
+
+        backend
+            .start(
+                super::super::discovery_backend_v2::DiscoverySessionConfig::new(1).unwrap(),
+                context,
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        let mut last_observed = None;
+        {
+            let mut sink = super::super::discovery_backend_v2::DiscoveryEventSink::new(
+                backend_id,
+                started_at,
+                started_at,
+                1,
+                &mut events,
+                &mut last_observed,
+            );
+            backend.poll(started_at, &mut sink).unwrap();
+        }
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../../tests/fixtures/tls-test-ca.der").to_vec(),
+            ))
+            .unwrap();
+
+        let mut connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
+        let result = connector.connect(events[0].handle(), Instant::now() + Duration::from_secs(5));
+
+        assert!(matches!(result, Err(ConnectorError::ConnectionFailed)));
+
+        backend.stop().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_tls_connection_without_matching_alpn() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate =
+            CertificateDer::from(include_bytes!("../../tests/fixtures/tls-test-cert.der").to_vec());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../tests/fixtures/tls-test-key.der").to_vec(),
+        ));
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+        server_config.alpn_protocols = vec![b"byngonet/other".to_vec()];
+
+        let server_config = Arc::new(server_config);
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let connection = ServerConnection::new(server_config).unwrap();
+            let mut tls = StreamOwned::new(connection, socket);
+            let mut byte = [0_u8; 1];
+            let _ = tls.read(&mut byte);
+        });
+
+        let backend_id = CandidateBackendId::new(0x75);
+        let mut backend = ExplicitAddressBackendV2::new(backend_id, vec![address]).unwrap();
+
+        let started_at = Instant::now();
+        let context = super::super::discovery_backend_v2::DiscoveryBackendContext::new(
+            started_at,
+            Duration::from_secs(10),
+            1,
+        );
+
+        backend
+            .start(
+                super::super::discovery_backend_v2::DiscoverySessionConfig::new(1).unwrap(),
+                context,
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        let mut last_observed = None;
+        {
+            let mut sink = super::super::discovery_backend_v2::DiscoveryEventSink::new(
+                backend_id,
+                started_at,
+                started_at,
+                1,
+                &mut events,
+                &mut last_observed,
+            );
+            backend.poll(started_at, &mut sink).unwrap();
+        }
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../../tests/fixtures/tls-test-ca.der").to_vec(),
+            ))
+            .unwrap();
+
+        let mut connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
+        let result = connector.connect(events[0].handle(), Instant::now() + Duration::from_secs(5));
+
+        assert!(matches!(result, Err(ConnectorError::ConnectionFailed)));
+
+        backend.stop().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn rejects_tls_certificate_with_mismatched_ip_san() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
