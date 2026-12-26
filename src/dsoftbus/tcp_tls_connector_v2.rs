@@ -536,6 +536,127 @@ mod tests {
     }
 
     #[test]
+    fn coordinator_connects_explicit_candidate_through_tls_connector() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate =
+            CertificateDer::from(include_bytes!("../../tests/fixtures/tls-test-cert.der").to_vec());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../tests/fixtures/tls-test-key.der").to_vec(),
+        ));
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+
+        server_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+        let server_config = Arc::new(server_config);
+
+        let server_config_for_thread = Arc::clone(&server_config);
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let connection = ServerConnection::new(server_config_for_thread).unwrap();
+            let mut tls = StreamOwned::new(connection, socket);
+
+            let mut header = [0_u8; 2];
+            tls.read_exact(&mut header).unwrap();
+            let length = usize::from(u16::from_be_bytes(header));
+            assert!(length > 0 && length <= MAX_SECURITY_MESSAGE_V2_SIZE);
+
+            let mut message = vec![0_u8; length];
+            tls.read_exact(&mut message).unwrap();
+
+            assert_eq!(
+                tls.conn.protocol_version(),
+                Some(rustls::ProtocolVersion::TLSv1_3)
+            );
+            assert_eq!(tls.conn.alpn_protocol(), Some(ALPN_PROTOCOL));
+
+            tls.write_all(&header).unwrap();
+            tls.write_all(&message).unwrap();
+            tls.flush().unwrap();
+        });
+
+        let backend_id = CandidateBackendId::new(0x73);
+        let backend = ExplicitAddressBackendV2::new(backend_id, vec![address]).unwrap();
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../../tests/fixtures/tls-test-ca.der").to_vec(),
+            ))
+            .unwrap();
+
+        let connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
+
+        let limits = super::super::discovery_v2::DiscoveryLimits::new(
+            Duration::from_secs(60),
+            Duration::from_secs(10),
+            8,
+        )
+        .unwrap();
+
+        let session_config =
+            super::super::discovery_backend_v2::DiscoverySessionConfig::new(16).unwrap();
+
+        let mut coordinator =
+            super::super::discovery_coordinator_v2::DiscoveryCoordinator::new_with_connection_limit(
+                limits,
+                session_config,
+                1,
+                1,
+            )
+            .unwrap();
+
+        coordinator.register_backend(backend).unwrap();
+        coordinator.register_connector(connector).unwrap();
+
+        let started_at = Instant::now();
+        coordinator.start(started_at).unwrap();
+
+        let poll_at = Instant::now();
+        assert_eq!(coordinator.poll(poll_at).unwrap(), 1);
+
+        let candidates = coordinator.candidate_ids();
+        assert_eq!(candidates.len(), 1);
+
+        let connect_at = Instant::now();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let connection_id = coordinator
+            .connect_candidate(candidates[0], connect_at, deadline)
+            .unwrap();
+
+        assert_eq!(coordinator.connection_count(), 1);
+
+        let message = b"coordinator-tls-integration";
+        coordinator
+            .send_message(connection_id, message, deadline)
+            .unwrap();
+
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+        let length = coordinator
+            .receive_message(connection_id, &mut received, deadline)
+            .unwrap();
+
+        assert_eq!(&received[..length], message);
+
+        coordinator.close_connection(connection_id).unwrap();
+        assert_eq!(coordinator.connection_count(), 0);
+
+        coordinator.stop().unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
     fn rejects_tls_certificate_with_mismatched_ip_san() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
