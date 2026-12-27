@@ -1809,6 +1809,56 @@ mod tests {
     }
 
     #[test]
+    fn backend_poll_failure_cleanup_failure_is_retained_for_retry() {
+        let mut coordinator = coordinator(1);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let fail_stop = Rc::new(Cell::new(true));
+
+        let probe = BackendProbe::new(1, events.clone())
+            .with_observation(99)
+            .with_stop_control(fail_stop.clone());
+        let fail_poll = probe.fail_poll.clone();
+
+        coordinator.register_backend(probe).unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+        assert_eq!(coordinator.poll(now).unwrap(), 1);
+        assert_eq!(coordinator.candidate_handle_count(), 1);
+
+        fail_poll.set(true);
+        let later = now + Duration::from_secs(1);
+
+        assert_eq!(
+            coordinator.poll(later),
+            Err(CoordinatorError::BackendPollFailed {
+                backend_id: CandidateBackendId::new(1),
+                error: BackendError::BackendFailure,
+                cleanup_failures: 1,
+            })
+        );
+
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+        assert_eq!(coordinator.candidate_handle_count(), 0);
+        assert!(coordinator.candidate_ids().is_empty());
+        assert_eq!(
+            coordinator.start(later),
+            Err(CoordinatorError::InvalidState)
+        );
+
+        fail_stop.set(false);
+        assert_eq!(coordinator.stop(), Ok(()));
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+
+        let stop_attempts = events
+            .borrow()
+            .iter()
+            .filter(|(_, event)| *event == "stop")
+            .count();
+        assert_eq!(stop_attempts, 2);
+    }
+
+    #[test]
     fn backend_poll_failure_discards_its_event_batch() {
         let mut coordinator = coordinator(1);
         let events = Rc::new(RefCell::new(Vec::new()));
