@@ -2047,6 +2047,34 @@ mod tests {
     }
 
     #[test]
+    fn application_receive_sequence_exhaustion_is_terminal() {
+        let (mut initiator, mut responder) = confirmed_application_sessions();
+
+        initiator.send_sequence = Some(u64::MAX);
+        responder.receive_sequence = Some(u64::MAX);
+
+        let final_message = initiator.encrypt(1, b"final receive sequence").unwrap();
+        assert_eq!(final_message.sequence, u64::MAX);
+
+        let (message_type, plaintext) = responder.decrypt(&final_message).unwrap();
+        assert_eq!(message_type, 1);
+        assert_eq!(plaintext, b"final receive sequence");
+        assert_eq!(responder.receive_sequence, None);
+        assert!(responder.is_active());
+
+        assert!(matches!(
+            responder.decrypt(&final_message),
+            Err(SessionErrorV2::ApplicationSequenceExhausted)
+        ));
+        assert!(!responder.is_active());
+
+        assert!(matches!(
+            responder.decrypt(&final_message),
+            Err(SessionErrorV2::ApplicationSessionFailed)
+        ));
+    }
+
+    #[test]
     fn aws_lc_hkdf_sha256_matches_rfc5869_case_one() {
         struct TestOutputLength(usize);
 
