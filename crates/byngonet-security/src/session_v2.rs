@@ -1222,11 +1222,6 @@ fn expand_nonce_prefix(
     prk: &aws_lc_rs::hkdf::Prk,
     label: &[u8],
 ) -> Result<Zeroizing<[u8; 4]>, SessionErrorV2> {
-    let mut info = Vec::with_capacity(SESSION_KEY_SCHEDULE_DOMAIN_V2.len() + label.len());
-
-    append_length_prefixed(&mut info, SESSION_KEY_SCHEDULE_DOMAIN_V2);
-    append_length_prefixed(&mut info, label);
-
     // AWS-LC HKDF expansion uses a full SHA-256 output block here.
     // Derive 32 bytes, then retain only the four-byte nonce prefix.
     // The temporary 32-byte output is zeroized when it is dropped.
