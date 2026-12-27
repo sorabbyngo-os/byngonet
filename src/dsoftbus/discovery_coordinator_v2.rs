@@ -2003,6 +2003,66 @@ mod tests {
     }
 
     #[test]
+    fn multiple_backend_stop_failures_are_retried_independently() {
+        let mut coordinator = coordinator(3);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let first_stop_control = Rc::new(Cell::new(true));
+        let second_stop_control = Rc::new(Cell::new(true));
+
+        coordinator
+            .register_backend(
+                BackendProbe::new(1, events.clone()).with_stop_control(first_stop_control.clone()),
+            )
+            .unwrap();
+        coordinator
+            .register_backend(
+                BackendProbe::new(2, events.clone()).with_stop_control(second_stop_control.clone()),
+            )
+            .unwrap();
+        coordinator
+            .register_backend(BackendProbe::new(3, events.clone()))
+            .unwrap();
+
+        coordinator.start(Instant::now()).unwrap();
+
+        assert_eq!(
+            coordinator.stop(),
+            Err(CoordinatorError::CleanupFailed { failures: 2 })
+        );
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (1, "start"),
+                (2, "start"),
+                (3, "start"),
+                (3, "stop"),
+                (2, "stop"),
+                (1, "stop"),
+            ]
+        );
+
+        first_stop_control.set(false);
+        second_stop_control.set(false);
+
+        assert_eq!(coordinator.stop(), Ok(()));
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (1, "start"),
+                (2, "start"),
+                (3, "start"),
+                (3, "stop"),
+                (2, "stop"),
+                (1, "stop"),
+                (2, "stop"),
+                (1, "stop"),
+            ]
+        );
+    }
+
+    #[test]
     fn security_transport_send_forwards_exact_message() {
         let (mut coordinator, now, candidate, control) = coordinator_with_controlled_transport(700);
         let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
