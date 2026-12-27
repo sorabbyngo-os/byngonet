@@ -1546,6 +1546,56 @@ mod tests {
     }
 
     #[test]
+    fn failed_start_cleanup_failure_is_retained_for_retry() {
+        let mut coordinator = coordinator(2);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let rollback_stop_control = Rc::new(Cell::new(true));
+
+        coordinator
+            .register_backend(
+                BackendProbe::new(1, events.clone())
+                    .with_stop_control(rollback_stop_control.clone()),
+            )
+            .unwrap();
+        coordinator
+            .register_backend(BackendProbe::new(2, events.clone()).with_start_failure())
+            .unwrap();
+
+        assert_eq!(
+            coordinator.start(Instant::now()),
+            Err(CoordinatorError::BackendStartFailed {
+                backend_id: CandidateBackendId::new(2),
+                error: BackendError::BackendFailure,
+                cleanup_failures: 1,
+            })
+        );
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+        assert_eq!(
+            *events.borrow(),
+            vec![(1, "start"), (2, "start"), (2, "stop"), (1, "stop"),]
+        );
+
+        assert_eq!(
+            coordinator.start(Instant::now()),
+            Err(CoordinatorError::InvalidState)
+        );
+
+        rollback_stop_control.set(false);
+        assert_eq!(coordinator.stop(), Ok(()));
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                (1, "start"),
+                (2, "start"),
+                (2, "stop"),
+                (1, "stop"),
+                (1, "stop"),
+            ]
+        );
+    }
+
+    #[test]
     fn successful_poll_tracks_candidate_mapping() {
         let mut coordinator = coordinator(1);
         let events = Rc::new(RefCell::new(Vec::new()));
