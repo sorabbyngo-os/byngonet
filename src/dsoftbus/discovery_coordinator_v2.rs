@@ -958,7 +958,7 @@ mod tests {
         fail_poll: Rc<Cell<bool>>,
         emit_enabled: Rc<Cell<bool>>,
         emit_future_timestamp: Rc<Cell<bool>>,
-        handle_value: u128,
+        handle_value: Rc<Cell<u128>>,
         fail_stop: Rc<Cell<bool>>,
         received_context: Rc<RefCell<Option<DiscoveryBackendContext>>>,
     }
@@ -973,7 +973,7 @@ mod tests {
                 fail_poll: Rc::new(Cell::new(false)),
                 emit_enabled: Rc::new(Cell::new(false)),
                 emit_future_timestamp: Rc::new(Cell::new(false)),
-                handle_value: 100,
+                handle_value: Rc::new(Cell::new(100)),
                 fail_stop: Rc::new(Cell::new(false)),
                 received_context: Rc::new(RefCell::new(None)),
             }
@@ -991,7 +991,7 @@ mod tests {
 
         fn with_observation(mut self, handle_value: u128) -> Self {
             self.emit_enabled.set(true);
-            self.handle_value = handle_value;
+            self.handle_value.set(handle_value);
             self
         }
 
@@ -1041,7 +1041,7 @@ mod tests {
                 // Deliberately ignore the sink result. The coordinator must
                 // still detect rejected events through the sink rejection flag.
                 let _ = sink.emit(BackendEvent::CandidateObserved {
-                    handle: BackendCandidateHandle::new(self.id, self.handle_value),
+                    handle: BackendCandidateHandle::new(self.id, self.handle_value.get()),
                     observed_at,
                 });
             }
@@ -2347,6 +2347,82 @@ mod tests {
 
         assert_eq!(coordinator.state(), CoordinatorState::Stopped);
         assert_eq!(coordinator.connection_count(), 1);
+    }
+
+    #[test]
+    fn registered_connector_is_reused_after_discovery_restart() {
+        let mut coordinator = DiscoveryCoordinator::new_with_connection_limit(
+            DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8).unwrap(),
+            DiscoverySessionConfig::new(16).unwrap(),
+            1,
+            2,
+        )
+        .unwrap();
+
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let backend = BackendProbe::new(1, events).with_observation(100);
+        let handle_control = backend.handle_value.clone();
+        coordinator.register_backend(backend).unwrap();
+
+        let observed_handles = Rc::new(RefCell::new(Vec::new()));
+        coordinator
+            .register_connector(ConnectorProbe {
+                id: CandidateBackendId::new(1),
+                observed_handles: observed_handles.clone(),
+                fail_connect: Rc::new(Cell::new(false)),
+                close_failures: Rc::new(Cell::new(0)),
+                close_calls: Rc::new(Cell::new(0)),
+                control: TransportProbeControl::default(),
+            })
+            .unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+        coordinator.poll(now).unwrap();
+
+        let first_candidate = coordinator
+            .candidate_ids()
+            .into_iter()
+            .next()
+            .expect("first session should discover a candidate");
+        let first_deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+
+        let first_connection = coordinator
+            .connect_candidate(first_candidate, now, first_deadline)
+            .unwrap();
+
+        assert_eq!(first_connection.as_u64(), 1);
+        assert_eq!(&*observed_handles.borrow(), &[100]);
+
+        coordinator.stop().unwrap();
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+        assert_eq!(coordinator.connection_count(), 1);
+
+        let second_session_start = now.checked_add(Duration::from_secs(1)).unwrap();
+        handle_control.set(200);
+
+        coordinator.start(second_session_start).unwrap();
+        coordinator.poll(second_session_start).unwrap();
+
+        let second_candidate = coordinator
+            .candidate_ids()
+            .into_iter()
+            .next()
+            .expect("restarted session should discover a fresh candidate");
+
+        assert_ne!(first_candidate, second_candidate);
+
+        let second_deadline = second_session_start
+            .checked_add(Duration::from_secs(5))
+            .unwrap();
+        let second_connection = coordinator
+            .connect_candidate(second_candidate, second_session_start, second_deadline)
+            .unwrap();
+
+        assert_eq!(second_connection.as_u64(), 2);
+        assert_eq!(&*observed_handles.borrow(), &[100, 200]);
+        assert_eq!(coordinator.connection_count(), 2);
+        assert_eq!(coordinator.state(), CoordinatorState::Active);
     }
 
     #[test]
