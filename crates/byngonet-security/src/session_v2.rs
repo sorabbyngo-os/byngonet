@@ -1328,6 +1328,14 @@ mod tests {
             &*initiator_keys.application_r2i,
             &*responder_keys.application_r2i,
         );
+        assert_eq!(
+            &*initiator_keys.nonce_prefix_i2r,
+            &*responder_keys.nonce_prefix_i2r,
+        );
+        assert_eq!(
+            &*initiator_keys.nonce_prefix_r2i,
+            &*responder_keys.nonce_prefix_r2i,
+        );
     }
 
     #[test]
@@ -1347,6 +1355,7 @@ mod tests {
         assert_ne!(&*keys.confirmation_r2i, &*keys.application_i2r,);
         assert_ne!(&*keys.confirmation_r2i, &*keys.application_r2i,);
         assert_ne!(&*keys.application_i2r, &*keys.application_r2i,);
+        assert_ne!(&*keys.nonce_prefix_i2r, &*keys.nonce_prefix_r2i,);
     }
 
     #[test]
