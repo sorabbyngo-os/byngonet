@@ -954,7 +954,7 @@ mod tests {
         id: CandidateBackendId,
         raw_id: u32,
         events: Rc<RefCell<Vec<(u32, &'static str)>>>,
-        fail_start: bool,
+        fail_start: Rc<Cell<bool>>,
         fail_poll: Rc<Cell<bool>>,
         emit_enabled: Rc<Cell<bool>>,
         emit_future_timestamp: Rc<Cell<bool>>,
@@ -969,7 +969,7 @@ mod tests {
                 id: CandidateBackendId::new(id),
                 raw_id: id,
                 events,
-                fail_start: false,
+                fail_start: Rc::new(Cell::new(false)),
                 fail_poll: Rc::new(Cell::new(false)),
                 emit_enabled: Rc::new(Cell::new(false)),
                 emit_future_timestamp: Rc::new(Cell::new(false)),
@@ -980,7 +980,7 @@ mod tests {
         }
 
         fn with_start_failure(mut self) -> Self {
-            self.fail_start = true;
+            self.fail_start.set(true);
             self
         }
 
@@ -1019,7 +1019,7 @@ mod tests {
         ) -> Result<(), BackendError> {
             *self.received_context.borrow_mut() = Some(context);
             self.events.borrow_mut().push((self.raw_id, "start"));
-            if self.fail_start {
+            if self.fail_start.get() {
                 Err(BackendError::BackendFailure)
             } else {
                 Ok(())
@@ -1593,6 +1593,74 @@ mod tests {
                 (1, "stop"),
             ]
         );
+    }
+
+    #[test]
+    fn registered_connector_remains_usable_after_startup_rollback() {
+        let mut coordinator = coordinator(2);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let stop_control = Rc::new(Cell::new(true));
+
+        coordinator
+            .register_backend(
+                BackendProbe::new(1, events.clone())
+                    .with_observation(321)
+                    .with_stop_control(stop_control.clone()),
+            )
+            .unwrap();
+
+        let failing_backend = BackendProbe::new(2, events.clone()).with_start_failure();
+        let start_control = failing_backend.fail_start.clone();
+        coordinator.register_backend(failing_backend).unwrap();
+
+        let observed_handles = Rc::new(RefCell::new(Vec::new()));
+        coordinator
+            .register_connector(ConnectorProbe {
+                id: CandidateBackendId::new(1),
+                observed_handles: observed_handles.clone(),
+                fail_connect: Rc::new(Cell::new(false)),
+                close_failures: Rc::new(Cell::new(0)),
+                close_calls: Rc::new(Cell::new(0)),
+                control: TransportProbeControl::default(),
+            })
+            .unwrap();
+
+        assert_eq!(
+            coordinator.start(Instant::now()),
+            Err(CoordinatorError::BackendStartFailed {
+                backend_id: CandidateBackendId::new(2),
+                error: BackendError::BackendFailure,
+                cleanup_failures: 1,
+            })
+        );
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+        assert_eq!(coordinator.registered_backend_count(), 2);
+        assert_eq!(coordinator.registered_connector_count(), 1);
+
+        stop_control.set(false);
+        start_control.set(false);
+        coordinator.stop().unwrap();
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+        assert_eq!(coordinator.poll(now).unwrap(), 1);
+
+        let candidate = coordinator
+            .candidate_ids()
+            .into_iter()
+            .next()
+            .expect("recovered session should discover backend 1 candidate");
+        let deadline = now.checked_add(Duration::from_secs(5)).unwrap();
+
+        let connection = coordinator
+            .connect_candidate(candidate, now, deadline)
+            .unwrap();
+
+        assert_eq!(connection.as_u64(), 1);
+        assert_eq!(&*observed_handles.borrow(), &[321]);
+        assert_eq!(coordinator.connection_count(), 1);
+        assert_eq!(coordinator.state(), CoordinatorState::Active);
     }
 
     #[test]
