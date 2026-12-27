@@ -662,6 +662,25 @@ mod tests {
         );
     }
 
+    #[test]
+    fn existing_lease_expires_at_ttl_boundary() {
+        let start = Instant::now();
+        let ttl = Duration::from_secs(5);
+        let registry = registry();
+        registry.begin_session(context(start, ttl, 2)).unwrap();
+
+        let handle = registry
+            .insert("endpoint".to_owned(), start, start)
+            .unwrap();
+        let lease = registry.resolve(handle, start).unwrap();
+
+        assert_eq!(
+            lease.with_endpoint(start + ttl, |endpoint| endpoint.len()),
+            Err(CandidateRegistryError::CandidateUnavailable)
+        );
+    }
+
+    #[test]
     fn generation_rejects_same_value_from_previous_session() {
         let start = Instant::now();
         let registry = registry();
