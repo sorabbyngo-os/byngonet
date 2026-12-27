@@ -957,7 +957,7 @@ mod tests {
         fail_start: bool,
         fail_poll: Rc<Cell<bool>>,
         emit_enabled: Rc<Cell<bool>>,
-        emit_future_timestamp: bool,
+        emit_future_timestamp: Rc<Cell<bool>>,
         handle_value: u128,
         fail_stop: Rc<Cell<bool>>,
         received_context: Rc<RefCell<Option<DiscoveryBackendContext>>>,
@@ -972,7 +972,7 @@ mod tests {
                 fail_start: false,
                 fail_poll: Rc::new(Cell::new(false)),
                 emit_enabled: Rc::new(Cell::new(false)),
-                emit_future_timestamp: false,
+                emit_future_timestamp: Rc::new(Cell::new(false)),
                 handle_value: 100,
                 fail_stop: Rc::new(Cell::new(false)),
                 received_context: Rc::new(RefCell::new(None)),
@@ -995,9 +995,9 @@ mod tests {
             self
         }
 
-        fn with_future_timestamp(mut self) -> Self {
+        fn with_future_timestamp(self) -> Self {
             self.emit_enabled.set(true);
-            self.emit_future_timestamp = true;
+            self.emit_future_timestamp.set(true);
             self
         }
 
@@ -1032,7 +1032,7 @@ mod tests {
             sink: &mut super::super::discovery_backend_v2::DiscoveryEventSink<'_>,
         ) -> Result<(), BackendError> {
             if self.emit_enabled.get() {
-                let observed_at = if self.emit_future_timestamp {
+                let observed_at = if self.emit_future_timestamp.get() {
                     now.checked_add(Duration::from_secs(1)).unwrap()
                 } else {
                     now
@@ -1717,6 +1717,41 @@ mod tests {
 
         assert_eq!(coordinator.state(), CoordinatorState::Faulted);
         assert_eq!(coordinator.candidate_handle_count(), 0);
+    }
+
+    #[test]
+    fn rejected_backend_event_invalidates_previously_retained_candidates() {
+        let mut coordinator = coordinator(1);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let probe = BackendProbe::new(1, events).with_observation(99);
+        let future_timestamp = probe.emit_future_timestamp.clone();
+        coordinator.register_backend(probe).unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+
+        assert_eq!(coordinator.poll(now).unwrap(), 1);
+        assert_eq!(coordinator.candidate_handle_count(), 1);
+        let candidate = coordinator.candidate_ids()[0];
+
+        future_timestamp.set(true);
+        let later = now + Duration::from_secs(1);
+
+        assert_eq!(
+            coordinator.poll(later),
+            Err(CoordinatorError::InvalidBackendEvents {
+                backend_id: CandidateBackendId::new(1),
+                cleanup_failures: 0,
+            })
+        );
+
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+        assert_eq!(coordinator.candidate_handle_count(), 0);
+        assert!(coordinator.candidate_ids().is_empty());
+        assert_eq!(
+            coordinator.connect_candidate(candidate, later, later + Duration::from_secs(5),),
+            Err(CoordinatorError::InvalidState)
+        );
     }
 
     #[test]
