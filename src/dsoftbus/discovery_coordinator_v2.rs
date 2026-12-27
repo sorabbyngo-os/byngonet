@@ -2003,6 +2003,85 @@ mod tests {
     }
 
     #[test]
+    fn registration_resumes_after_cleanup_recovery_without_replacing_existing_configuration() {
+        let mut coordinator = coordinator(2);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let stop_control = Rc::new(Cell::new(true));
+
+        coordinator
+            .register_backend(
+                BackendProbe::new(1, events.clone()).with_stop_control(stop_control.clone()),
+            )
+            .unwrap();
+
+        let first_connector = ConnectorProbe {
+            id: CandidateBackendId::new(1),
+            observed_handles: Rc::new(RefCell::new(Vec::new())),
+            fail_connect: Rc::new(Cell::new(false)),
+            close_failures: Rc::new(Cell::new(0)),
+            close_calls: Rc::new(Cell::new(0)),
+            control: TransportProbeControl::default(),
+        };
+        coordinator.register_connector(first_connector).unwrap();
+
+        coordinator.start(Instant::now()).unwrap();
+
+        assert_eq!(
+            coordinator.stop(),
+            Err(CoordinatorError::CleanupFailed { failures: 1 })
+        );
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+
+        stop_control.set(false);
+        coordinator.stop().unwrap();
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+
+        coordinator
+            .register_backend(BackendProbe::new(2, events.clone()))
+            .unwrap();
+
+        coordinator
+            .register_connector(ConnectorProbe {
+                id: CandidateBackendId::new(2),
+                observed_handles: Rc::new(RefCell::new(Vec::new())),
+                fail_connect: Rc::new(Cell::new(false)),
+                close_failures: Rc::new(Cell::new(0)),
+                close_calls: Rc::new(Cell::new(0)),
+                control: TransportProbeControl::default(),
+            })
+            .unwrap();
+
+        assert_eq!(coordinator.registered_backend_count(), 2);
+        assert_eq!(coordinator.registered_connector_count(), 2);
+
+        assert_eq!(
+            coordinator.register_backend(BackendProbe::new(1, events.clone())),
+            Err(CoordinatorError::DuplicateBackend(CandidateBackendId::new(
+                1
+            )))
+        );
+        assert_eq!(
+            coordinator.register_backend(BackendProbe::new(2, events)),
+            Err(CoordinatorError::DuplicateBackend(CandidateBackendId::new(
+                2
+            )))
+        );
+        assert_eq!(
+            coordinator.register_connector(ConnectorProbe {
+                id: CandidateBackendId::new(1),
+                observed_handles: Rc::new(RefCell::new(Vec::new())),
+                fail_connect: Rc::new(Cell::new(false)),
+                close_failures: Rc::new(Cell::new(0)),
+                close_calls: Rc::new(Cell::new(0)),
+                control: TransportProbeControl::default(),
+            }),
+            Err(CoordinatorError::DuplicateConnector(
+                CandidateBackendId::new(1)
+            ))
+        );
+    }
+
+    #[test]
     fn multiple_backend_stop_failures_are_retried_independently() {
         let mut coordinator = coordinator(3);
         let events = Rc::new(RefCell::new(Vec::new()));
