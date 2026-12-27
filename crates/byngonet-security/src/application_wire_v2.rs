@@ -299,6 +299,30 @@ mod tests {
     }
 
     #[test]
+    fn rejects_wire_ciphertext_shorter_than_authentication_tag() {
+        let mut encoded = encode_application_message_v2(&message(16)).unwrap();
+        encoded[109..111].copy_from_slice(&15u16.to_be_bytes());
+
+        assert_eq!(
+            decode_application_message_v2(&encoded),
+            Err(ApplicationWireCodecError::InvalidCiphertextLength)
+        );
+    }
+
+    #[test]
+    fn rejects_wire_ciphertext_larger_than_record_limit() {
+        let mut encoded = encode_application_message_v2(&message(16)).unwrap();
+        encoded[109..111].copy_from_slice(
+            &((MAX_APPLICATION_CIPHERTEXT_V2_SIZE + 1) as u16).to_be_bytes()
+        );
+
+        assert_eq!(
+            decode_application_message_v2(&encoded),
+            Err(ApplicationWireCodecError::InvalidCiphertextLength)
+        );
+    }
+
+    #[test]
     fn rejects_oversized_input_before_decoding() {
         let encoded = vec![0; MAX_APPLICATION_RECORD_V2_SIZE + 1];
 
