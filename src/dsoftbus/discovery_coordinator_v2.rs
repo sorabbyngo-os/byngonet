@@ -1664,6 +1664,95 @@ mod tests {
     }
 
     #[test]
+    fn stale_candidate_id_is_rejected_after_startup_rollback_and_recovery() {
+        let mut coordinator = coordinator(2);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let stop_control = Rc::new(Cell::new(false));
+
+        coordinator
+            .register_backend(
+                BackendProbe::new(1, events.clone())
+                    .with_observation(654)
+                    .with_stop_control(stop_control.clone()),
+            )
+            .unwrap();
+
+        let backend_two = BackendProbe::new(2, events.clone());
+        let start_control = backend_two.fail_start.clone();
+        coordinator.register_backend(backend_two).unwrap();
+
+        let observed_handles = Rc::new(RefCell::new(Vec::new()));
+        coordinator
+            .register_connector(ConnectorProbe {
+                id: CandidateBackendId::new(1),
+                observed_handles: observed_handles.clone(),
+                fail_connect: Rc::new(Cell::new(false)),
+                close_failures: Rc::new(Cell::new(0)),
+                close_calls: Rc::new(Cell::new(0)),
+                control: TransportProbeControl::default(),
+            })
+            .unwrap();
+
+        let first_now = Instant::now();
+        coordinator.start(first_now).unwrap();
+        assert_eq!(coordinator.poll(first_now).unwrap(), 1);
+
+        let stale_candidate = coordinator
+            .candidate_ids()
+            .into_iter()
+            .next()
+            .expect("first session should discover a candidate");
+
+        coordinator.stop().unwrap();
+
+        start_control.set(true);
+        stop_control.set(true);
+
+        assert_eq!(
+            coordinator.start(Instant::now()),
+            Err(CoordinatorError::BackendStartFailed {
+                backend_id: CandidateBackendId::new(2),
+                error: BackendError::BackendFailure,
+                cleanup_failures: 1,
+            })
+        );
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+
+        start_control.set(false);
+        stop_control.set(false);
+        coordinator.stop().unwrap();
+        assert_eq!(coordinator.state(), CoordinatorState::Stopped);
+
+        let recovered_now = Instant::now();
+        coordinator.start(recovered_now).unwrap();
+        assert_eq!(coordinator.poll(recovered_now).unwrap(), 1);
+
+        let new_candidate = coordinator
+            .candidate_ids()
+            .into_iter()
+            .next()
+            .expect("recovered session should discover a new candidate");
+
+        assert_ne!(stale_candidate, new_candidate);
+
+        let deadline = recovered_now.checked_add(Duration::from_secs(5)).unwrap();
+
+        assert_eq!(
+            coordinator.connect_candidate(stale_candidate, recovered_now, deadline),
+            Err(CoordinatorError::CandidateUnavailable(stale_candidate))
+        );
+
+        let connection = coordinator
+            .connect_candidate(new_candidate, recovered_now, deadline)
+            .unwrap();
+
+        assert_eq!(connection.as_u64(), 1);
+        assert_eq!(&*observed_handles.borrow(), &[654]);
+        assert_eq!(coordinator.connection_count(), 1);
+        assert_eq!(coordinator.state(), CoordinatorState::Active);
+    }
+
+    #[test]
     fn successful_poll_tracks_candidate_mapping() {
         let mut coordinator = coordinator(1);
         let events = Rc::new(RefCell::new(Vec::new()));
