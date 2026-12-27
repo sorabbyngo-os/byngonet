@@ -955,7 +955,7 @@ mod tests {
         raw_id: u32,
         events: Rc<RefCell<Vec<(u32, &'static str)>>>,
         fail_start: bool,
-        fail_poll: bool,
+        fail_poll: Rc<Cell<bool>>,
         emit_enabled: Rc<Cell<bool>>,
         emit_future_timestamp: bool,
         handle_value: u128,
@@ -970,7 +970,7 @@ mod tests {
                 raw_id: id,
                 events,
                 fail_start: false,
-                fail_poll: false,
+                fail_poll: Rc::new(Cell::new(false)),
                 emit_enabled: Rc::new(Cell::new(false)),
                 emit_future_timestamp: false,
                 handle_value: 100,
@@ -984,8 +984,8 @@ mod tests {
             self
         }
 
-        fn with_poll_failure(mut self) -> Self {
-            self.fail_poll = true;
+        fn with_poll_failure(self) -> Self {
+            self.fail_poll.set(true);
             self
         }
 
@@ -1046,7 +1046,7 @@ mod tests {
                 });
             }
 
-            if self.fail_poll {
+            if self.fail_poll.get() {
                 Err(BackendError::BackendFailure)
             } else {
                 Ok(())
@@ -1746,6 +1746,42 @@ mod tests {
 
         assert_eq!(coordinator.state(), CoordinatorState::Faulted);
         assert_eq!(coordinator.candidate_handle_count(), 0);
+    }
+
+    #[test]
+    fn backend_poll_failure_invalidates_previously_retained_candidates() {
+        let mut coordinator = coordinator(1);
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let probe = BackendProbe::new(1, events).with_observation(99);
+        let fail_poll = probe.fail_poll.clone();
+        coordinator.register_backend(probe).unwrap();
+
+        let now = Instant::now();
+        coordinator.start(now).unwrap();
+
+        assert_eq!(coordinator.poll(now).unwrap(), 1);
+        assert_eq!(coordinator.candidate_handle_count(), 1);
+        let candidate = coordinator.candidate_ids()[0];
+
+        fail_poll.set(true);
+        let later = now + Duration::from_secs(1);
+
+        assert_eq!(
+            coordinator.poll(later),
+            Err(CoordinatorError::BackendPollFailed {
+                backend_id: CandidateBackendId::new(1),
+                error: BackendError::BackendFailure,
+                cleanup_failures: 0,
+            })
+        );
+
+        assert_eq!(coordinator.state(), CoordinatorState::Faulted);
+        assert_eq!(coordinator.candidate_handle_count(), 0);
+        assert!(coordinator.candidate_ids().is_empty());
+        assert_eq!(
+            coordinator.connect_candidate(candidate, later, later + Duration::from_secs(5),),
+            Err(CoordinatorError::InvalidState)
+        );
     }
 
     #[test]
