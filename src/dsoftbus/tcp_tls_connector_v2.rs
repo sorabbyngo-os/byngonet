@@ -433,6 +433,19 @@ mod tests {
     fn transport_with_server_frame(
         frame: Vec<u8>,
     ) -> (Box<dyn ConnectedTransport>, std::thread::JoinHandle<()>) {
+        transport_with_server_frame_with_shutdown(frame, true)
+    }
+
+    fn transport_with_server_frame_without_close_notify(
+        frame: Vec<u8>,
+    ) -> (Box<dyn ConnectedTransport>, std::thread::JoinHandle<()>) {
+        transport_with_server_frame_with_shutdown(frame, false)
+    }
+
+    fn transport_with_server_frame_with_shutdown(
+        frame: Vec<u8>,
+        send_close_notify: bool,
+    ) -> (Box<dyn ConnectedTransport>, std::thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
 
@@ -461,8 +474,13 @@ mod tests {
             let connection = ServerConnection::new(server_config).unwrap();
             let mut tls = StreamOwned::new(connection, socket);
             let _ = tls.write_all(&frame);
-            tls.conn.send_close_notify();
-            let _ = tls.flush();
+
+            if send_close_notify {
+                tls.conn.send_close_notify();
+                let _ = tls.flush();
+            } else {
+                let _ = tls.sock.shutdown(std::net::Shutdown::Both);
+            }
         });
 
         let backend_id = CandidateBackendId::new(0x76);
@@ -510,6 +528,31 @@ mod tests {
 
         backend.stop().unwrap();
         (transport, server)
+    }
+
+    #[test]
+    fn rejects_abrupt_tcp_eof_at_frame_boundary_and_closes_transport() {
+        let (mut transport, server) =
+            transport_with_server_frame_without_close_notify(vec![0, 1, 0xaa]);
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert_eq!(
+            transport.receive_message(&mut received, deadline).unwrap(),
+            1
+        );
+        assert_eq!(received[0], 0xaa);
+
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::InvalidMessageBoundary)
+        ));
+        assert!(matches!(
+            transport.receive_message(&mut received, Instant::now() + Duration::from_secs(5)),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
     }
 
     #[test]
