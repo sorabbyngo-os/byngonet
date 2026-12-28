@@ -1963,6 +1963,62 @@ mod tests {
     }
 
     #[test]
+    fn retains_inbound_transport_after_initial_receive_and_close_failure() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        control.receive_failures.set(1);
+        control.close_failures.set(1);
+
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let result = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5));
+
+        let retained_id = ConnectionId::new(1);
+
+        assert!(matches!(
+            result,
+            Err(SecureConnectionManagerError::Coordinator(
+                CoordinatorError::ConnectionReceiveFailed {
+                    connection_id,
+                    error: TransportError::IoFailure,
+                }
+            )) if connection_id == retained_id
+        ));
+        assert_eq!(control.receive_calls.get(), 1);
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(retained_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(manager.security_session_state(retained_id), None);
+
+        let retry =
+            manager.drive_handshake_step(retained_id, Instant::now() + Duration::from_secs(5));
+        assert!(matches!(
+            retry,
+            Err(SecureConnectionManagerError::ConnectionQuarantined(id))
+                if id == retained_id
+        ));
+        assert_eq!(control.receive_calls.get(), 1);
+
+        manager.retry_quarantined_close(retained_id).unwrap();
+
+        assert_eq!(control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(retained_id), None);
+    }
+
+    #[test]
     fn retains_failed_inbound_close_for_retry() {
         let directory = TestDirectory::new();
         let provider = Arc::new(MemoryProvider::new());
