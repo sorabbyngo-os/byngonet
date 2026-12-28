@@ -423,6 +423,166 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
+    fn transport_with_server_frame(
+        frame: Vec<u8>,
+    ) -> (Box<dyn ConnectedTransport>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate =
+            CertificateDer::from(include_bytes!("../../tests/fixtures/tls-test-cert.der").to_vec());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../tests/fixtures/tls-test-key.der").to_vec(),
+        ));
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+        server_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+
+        let server_config = Arc::new(server_config);
+        let server = thread::spawn(move || {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let connection = ServerConnection::new(server_config).unwrap();
+            let mut tls = StreamOwned::new(connection, socket);
+            tls.write_all(&frame).unwrap();
+            tls.conn.send_close_notify();
+            tls.flush().unwrap();
+        });
+
+        let backend_id = CandidateBackendId::new(0x76);
+        let mut backend = ExplicitAddressBackendV2::new(backend_id, vec![address]).unwrap();
+
+        let started_at = Instant::now();
+        let context = super::super::discovery_backend_v2::DiscoveryBackendContext::new(
+            started_at,
+            Duration::from_secs(10),
+            1,
+        );
+
+        backend
+            .start(
+                super::super::discovery_backend_v2::DiscoverySessionConfig::new(1).unwrap(),
+                context,
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        let mut last_observed = None;
+        {
+            let mut sink = super::super::discovery_backend_v2::DiscoveryEventSink::new(
+                backend_id,
+                started_at,
+                started_at,
+                1,
+                &mut events,
+                &mut last_observed,
+            );
+            backend.poll(started_at, &mut sink).unwrap();
+        }
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../../tests/fixtures/tls-test-ca.der").to_vec(),
+            ))
+            .unwrap();
+
+        let mut connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
+        let transport = connector
+            .connect(
+                events[0].handle(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+
+        backend.stop().unwrap();
+        (transport, server)
+    }
+
+    #[test]
+    fn rejects_zero_length_tls_frame_and_closes_transport() {
+        let (mut transport, server) = transport_with_server_frame(vec![0, 0]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::InvalidMessageBoundary)
+        ));
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_tls_frame_header_and_closes_transport() {
+        let (mut transport, server) = transport_with_server_frame(vec![0]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::InvalidMessageBoundary)
+        ));
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_tls_frame_payload_and_closes_transport() {
+        let (mut transport, server) =
+            transport_with_server_frame(vec![0, 4, 0xaa, 0xbb]);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::InvalidMessageBoundary)
+        ));
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_tls_frame_and_closes_transport() {
+        let oversized_length = (MAX_SECURITY_MESSAGE_V2_SIZE as u16 + 1).to_be_bytes();
+        let (mut transport, server) =
+            transport_with_server_frame(oversized_length.to_vec());
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::MessageTooLarge)
+        ));
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
+    }
+
     #[test]
     fn loopback_tls13_connector_round_trips_one_framed_message() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
