@@ -176,8 +176,8 @@ impl TcpTlsTransport {
             }
         }
 
-        self.prepare_io(deadline)?;
         loop {
+            self.prepare_io(deadline)?;
             match self.socket.flush() {
                 Ok(()) => return Ok(()),
                 Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
@@ -343,11 +343,18 @@ fn flush_tls_connect(
         }
     }
 
-    let timeout = remaining(deadline)?;
-    socket
-        .set_write_timeout(Some(timeout))
-        .map_err(|_| ConnectorError::ConnectionFailed)?;
-    socket.flush().map_err(map_connect_io)
+    loop {
+        let timeout = remaining(deadline)?;
+        socket
+            .set_write_timeout(Some(timeout))
+            .map_err(|_| ConnectorError::ConnectionFailed)?;
+
+        match socket.flush() {
+            Ok(()) => return Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(map_connect_io(error)),
+        }
+    }
 }
 
 fn read_tls_connect(
@@ -453,9 +460,9 @@ mod tests {
 
             let connection = ServerConnection::new(server_config).unwrap();
             let mut tls = StreamOwned::new(connection, socket);
-            tls.write_all(&frame).unwrap();
+            let _ = tls.write_all(&frame);
             tls.conn.send_close_notify();
-            tls.flush().unwrap();
+            let _ = tls.flush();
         });
 
         let backend_id = CandidateBackendId::new(0x76);
@@ -498,14 +505,51 @@ mod tests {
 
         let mut connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
         let transport = connector
-            .connect(
-                events[0].handle(),
-                Instant::now() + Duration::from_secs(5),
-            )
+            .connect(events[0].handle(), Instant::now() + Duration::from_secs(5))
             .unwrap();
 
         backend.stop().unwrap();
         (transport, server)
+    }
+
+    #[test]
+    fn expired_send_deadline_times_out_and_closes_transport() {
+        let (mut transport, server) = transport_with_server_frame(vec![0, 1, 0xaa]);
+        let expired_deadline = Instant::now() - Duration::from_millis(1);
+
+        assert!(matches!(
+            transport.send_message(b"x", expired_deadline),
+            Err(TransportError::Timeout)
+        ));
+
+        assert!(matches!(
+            transport.receive_message(
+                &mut [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE],
+                Instant::now() + Duration::from_secs(5)
+            ),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn expired_receive_deadline_times_out_and_closes_transport() {
+        let (mut transport, server) = transport_with_server_frame(vec![0, 1, 0xaa]);
+        let expired_deadline = Instant::now() - Duration::from_millis(1);
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+
+        assert!(matches!(
+            transport.receive_message(&mut received, expired_deadline),
+            Err(TransportError::Timeout)
+        ));
+
+        assert!(matches!(
+            transport.receive_message(&mut received, Instant::now() + Duration::from_secs(5)),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
     }
 
     #[test]
@@ -546,8 +590,7 @@ mod tests {
 
     #[test]
     fn rejects_truncated_tls_frame_payload_and_closes_transport() {
-        let (mut transport, server) =
-            transport_with_server_frame(vec![0, 4, 0xaa, 0xbb]);
+        let (mut transport, server) = transport_with_server_frame(vec![0, 4, 0xaa, 0xbb]);
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
 
@@ -566,8 +609,7 @@ mod tests {
     #[test]
     fn rejects_oversized_tls_frame_and_closes_transport() {
         let oversized_length = (MAX_SECURITY_MESSAGE_V2_SIZE as u16 + 1).to_be_bytes();
-        let (mut transport, server) =
-            transport_with_server_frame(oversized_length.to_vec());
+        let (mut transport, server) = transport_with_server_frame(oversized_length.to_vec());
         let deadline = Instant::now() + Duration::from_secs(5);
         let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
 
