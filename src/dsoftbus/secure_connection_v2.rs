@@ -1806,6 +1806,84 @@ mod tests {
     }
 
     #[test]
+    fn rejects_inbound_transport_at_capacity_and_returns_it_usable() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        trust_store
+            .approve(peer_identity.statement(), 1_800_000_000_002)
+            .unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let first_control = InboundTransportControl::default();
+        let first_transport = InboundTransportProbe::new(message.clone(), first_control.clone());
+        let second_control = InboundTransportControl::default();
+        let second_transport = InboundTransportProbe::new(message.clone(), second_control.clone());
+
+        let coordinator = DiscoveryCoordinator::new_with_connection_limit(
+            DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8).unwrap(),
+            DiscoverySessionConfig::new(16).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        let mut manager = SecureConnectionManager::new(&local_identity, &trust_store, coordinator);
+
+        let first_id = manager
+            .accept_inbound_transport(
+                Box::new(first_transport),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("first inbound transport should be accepted");
+
+        let error = manager
+            .accept_inbound_transport(
+                Box::new(second_transport),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect_err("second inbound transport should be rejected at capacity");
+
+        let (coordinator_error, mut returned_transport) = match error {
+            SecureConnectionManagerError::InboundTransportRejected(rejection) => {
+                rejection.into_parts()
+            }
+            other => panic!("unexpected inbound capacity error: {other:?}"),
+        };
+
+        assert!(matches!(
+            coordinator_error,
+            CoordinatorError::ConnectionLimitReached
+        ));
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(first_id),
+            Some(ManagedConnectionStateV2::Handshake)
+        );
+        assert!(manager.security_session_state(first_id).is_some());
+        assert_eq!(first_control.close_calls.get(), 0);
+        assert_eq!(second_control.close_calls.get(), 0);
+
+        let mut buffer = [0u8; byngonet_security::wire_v2::MAX_SECURITY_MESSAGE_V2_SIZE];
+        let length = returned_transport
+            .receive_message(&mut buffer, Instant::now() + Duration::from_secs(5))
+            .expect("rejected transport should remain usable");
+
+        assert_eq!(&buffer[..length], message.as_slice());
+        assert_eq!(second_control.receive_calls.get(), 1);
+
+        returned_transport.close().unwrap();
+        assert_eq!(second_control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 1);
+
+        manager.close_connection(first_id).unwrap();
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(first_control.close_calls.get(), 1);
+    }
+
+    #[test]
     fn accepts_inbound_hello_from_approved_peer() {
         let directory = TestDirectory::new();
         let provider = Arc::new(MemoryProvider::new());
