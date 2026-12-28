@@ -932,7 +932,7 @@ mod tests {
     use std::collections::VecDeque;
     use std::rc::Rc;
 
-    use super::super::connector_v2::TransportError;
+    use super::super::connector_v2::{ConnectorError, TransportError};
 
     #[derive(Clone, Default)]
     struct InboundTransportControl {
@@ -1005,6 +1005,36 @@ mod tests {
             } else {
                 Ok(())
             }
+        }
+    }
+
+    struct ManagerConnectorProbe {
+        backend_id: CandidateBackendId,
+        calls: Rc<Cell<usize>>,
+        fail_connect: Rc<Cell<bool>>,
+        control: InboundTransportControl,
+    }
+
+    impl super::super::connector_v2::CandidateConnector for ManagerConnectorProbe {
+        fn backend_id(&self) -> CandidateBackendId {
+            self.backend_id
+        }
+
+        fn connect(
+            &mut self,
+            _handle: BackendCandidateHandle,
+            _deadline: Instant,
+        ) -> Result<Box<dyn super::super::connector_v2::ConnectedTransport>, ConnectorError>
+        {
+            self.calls.set(self.calls.get() + 1);
+            if self.fail_connect.get() {
+                return Err(ConnectorError::ConnectionFailed);
+            }
+
+            Ok(Box::new(InboundTransportProbe::new(
+                Vec::new(),
+                self.control.clone(),
+            )))
         }
     }
 
@@ -1140,6 +1170,124 @@ mod tests {
             1,
         )
         .expect("create discovery coordinator")
+    }
+
+    #[test]
+    fn rejects_unpaired_outbound_peer_without_connecting_candidate() {
+        let directory = TestDirectory::new();
+        let trust =
+            PeerTrustStoreV2::open(directory.path(), Arc::new(MemoryProvider::new())).unwrap();
+
+        let local = PersistentIdentityV2::generate(1_800_000_000_200).unwrap();
+        let peer = PersistentIdentityV2::generate(1_800_000_000_201).unwrap();
+        let calls = Rc::new(Cell::new(0));
+
+        let connector = ManagerConnectorProbe {
+            backend_id: CandidateBackendId::new(7),
+            calls: Rc::clone(&calls),
+            fail_connect: Rc::new(Cell::new(false)),
+            control: InboundTransportControl::default(),
+        };
+
+        let mut manager = SecureConnectionManager::new(&local, &trust, inbound_test_coordinator());
+        manager
+            .register_backend(OneShotBackend { emitted: false })
+            .unwrap();
+        manager.register_connector(connector).unwrap();
+
+        let now = Instant::now();
+        manager.start(now).unwrap();
+        manager.poll(now).unwrap();
+        let candidates = manager.candidate_ids();
+        assert_eq!(candidates.len(), 1);
+
+        let result = manager.connect_paired_candidate(
+            candidates[0],
+            peer.statement().node_id(),
+            Instant::now(),
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        assert!(matches!(
+            result,
+            Err(SecureConnectionManagerError::PeerNotPaired(id))
+                if id == *peer.statement().node_id()
+        ));
+        assert_eq!(calls.get(), 0);
+        assert_eq!(manager.connection_count(), 0);
+    }
+
+    #[test]
+    fn outbound_connector_failure_leaves_no_managed_connection_and_retry_succeeds() {
+        let directory = TestDirectory::new();
+        let trust =
+            PeerTrustStoreV2::open(directory.path(), Arc::new(MemoryProvider::new())).unwrap();
+
+        let local = PersistentIdentityV2::generate(1_800_000_000_210).unwrap();
+        let peer = PersistentIdentityV2::generate(1_800_000_000_211).unwrap();
+        trust.approve(peer.statement(), 1_800_000_000_212).unwrap();
+
+        let calls = Rc::new(Cell::new(0));
+        let fail_connect = Rc::new(Cell::new(true));
+
+        let connector = ManagerConnectorProbe {
+            backend_id: CandidateBackendId::new(7),
+            calls: Rc::clone(&calls),
+            fail_connect: Rc::clone(&fail_connect),
+            control: InboundTransportControl::default(),
+        };
+
+        let mut manager = SecureConnectionManager::new(&local, &trust, inbound_test_coordinator());
+        manager
+            .register_backend(OneShotBackend { emitted: false })
+            .unwrap();
+        manager.register_connector(connector).unwrap();
+
+        let now = Instant::now();
+        manager.start(now).unwrap();
+        manager.poll(now).unwrap();
+        let candidates = manager.candidate_ids();
+        assert_eq!(candidates.len(), 1);
+
+        let first = manager.connect_paired_candidate(
+            candidates[0],
+            peer.statement().node_id(),
+            Instant::now(),
+            Instant::now() + Duration::from_secs(5),
+        );
+
+        assert!(matches!(
+            first,
+            Err(SecureConnectionManagerError::Coordinator(
+                CoordinatorError::ConnectorFailed {
+                    backend_id,
+                    error: ConnectorError::ConnectionFailed,
+                }
+            )) if backend_id == CandidateBackendId::new(7)
+        ));
+        assert_eq!(calls.get(), 1);
+        assert_eq!(manager.connection_count(), 0);
+
+        fail_connect.set(false);
+        let connection_id = manager
+            .connect_paired_candidate(
+                candidates[0],
+                peer.statement().node_id(),
+                Instant::now(),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .expect("retry should establish the transport");
+
+        assert_eq!(connection_id.as_u64(), 1);
+        assert_eq!(calls.get(), 2);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(connection_id),
+            Some(ManagedConnectionStateV2::Handshake)
+        );
+
+        manager.close_connection(connection_id).unwrap();
+        assert_eq!(manager.connection_count(), 0);
     }
 
     #[test]
