@@ -425,7 +425,7 @@ mod tests {
     use rustls::StreamOwned;
     use rustls::pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::server::ServerConnection;
-    use std::io::{Read, Write};
+    use std::io::{Cursor, Read, Write};
     use std::net::TcpListener;
     use std::thread;
     use std::time::Duration;
@@ -528,6 +528,121 @@ mod tests {
 
         backend.stop().unwrap();
         (transport, server)
+    }
+
+    fn transport_with_truncated_tls_record(
+        frame: Vec<u8>,
+    ) -> (Box<dyn ConnectedTransport>, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+
+        let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+        let certificate =
+            CertificateDer::from(include_bytes!("../../tests/fixtures/tls-test-cert.der").to_vec());
+        let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(
+            include_bytes!("../../tests/fixtures/tls-test-key.der").to_vec(),
+        ));
+
+        let mut server_config = rustls::ServerConfig::builder_with_provider(provider)
+            .with_protocol_versions(&[&rustls::version::TLS13])
+            .unwrap()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate], private_key)
+            .unwrap();
+        server_config.alpn_protocols = vec![ALPN_PROTOCOL.to_vec()];
+
+        let server_config = Arc::new(server_config);
+        let server = thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(Duration::from_secs(5)))
+                .unwrap();
+
+            let mut connection = ServerConnection::new(server_config).unwrap();
+
+            while connection.is_handshaking() {
+                connection.complete_io(&mut socket).unwrap();
+            }
+
+            connection.writer().write_all(&frame).unwrap();
+
+            let mut encrypted = Cursor::new(Vec::new());
+            while connection.wants_write() {
+                connection.write_tls(&mut encrypted).unwrap();
+            }
+
+            let record = encrypted.into_inner();
+            assert!(record.len() > 7);
+
+            socket.write_all(&record[..7]).unwrap();
+            let _ = socket.shutdown(Shutdown::Both);
+        });
+
+        let backend_id = CandidateBackendId::new(0x77);
+        let mut backend = ExplicitAddressBackendV2::new(backend_id, vec![address]).unwrap();
+
+        let started_at = Instant::now();
+        let context = super::super::discovery_backend_v2::DiscoveryBackendContext::new(
+            started_at,
+            Duration::from_secs(10),
+            1,
+        );
+
+        backend
+            .start(
+                super::super::discovery_backend_v2::DiscoverySessionConfig::new(1).unwrap(),
+                context,
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        let mut last_observed = None;
+        {
+            let mut sink = super::super::discovery_backend_v2::DiscoveryEventSink::new(
+                backend_id,
+                started_at,
+                started_at,
+                1,
+                &mut events,
+                &mut last_observed,
+            );
+            backend.poll(started_at, &mut sink).unwrap();
+        }
+
+        let mut roots = RootCertStore::empty();
+        roots
+            .add(CertificateDer::from(
+                include_bytes!("../../tests/fixtures/tls-test-ca.der").to_vec(),
+            ))
+            .unwrap();
+
+        let mut connector = TcpTlsConnectorV2::new(&backend, roots).unwrap();
+        let transport = connector
+            .connect(events[0].handle(), Instant::now() + Duration::from_secs(5))
+            .unwrap();
+
+        backend.stop().unwrap();
+        (transport, server)
+    }
+
+    #[test]
+    fn rejects_truncated_encrypted_tls_record_and_closes_transport() {
+        let (mut transport, server) = transport_with_truncated_tls_record(vec![0, 1, 0xaa]);
+
+        let mut received = [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE];
+        let deadline = Instant::now() + Duration::from_secs(5);
+
+        assert!(matches!(
+            transport.receive_message(&mut received, deadline),
+            Err(TransportError::InvalidMessageBoundary)
+        ));
+
+        assert!(matches!(
+            transport.receive_message(&mut received, Instant::now() + Duration::from_secs(5)),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
     }
 
     #[test]
