@@ -513,6 +513,29 @@ mod tests {
     }
 
     #[test]
+    fn local_close_is_idempotent_and_rejects_future_io() {
+        let (mut transport, server) = transport_with_server_frame(vec![0, 1, 0xaa]);
+
+        transport.close().unwrap();
+        transport.close().unwrap();
+
+        assert!(matches!(
+            transport.send_message(b"x", Instant::now() + Duration::from_secs(5)),
+            Err(TransportError::Closed)
+        ));
+
+        assert!(matches!(
+            transport.receive_message(
+                &mut [0_u8; MAX_SECURITY_MESSAGE_V2_SIZE],
+                Instant::now() + Duration::from_secs(5)
+            ),
+            Err(TransportError::Closed)
+        ));
+
+        server.join().unwrap();
+    }
+
+    #[test]
     fn expired_send_deadline_times_out_and_closes_transport() {
         let (mut transport, server) = transport_with_server_frame(vec![0, 1, 0xaa]);
         let expired_deadline = Instant::now() - Duration::from_millis(1);
