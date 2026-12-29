@@ -157,6 +157,7 @@ pub struct SecureConnectionManager<'a> {
     coordinator: DiscoveryCoordinator,
     connections: HashMap<ConnectionId, ManagedConnection<'a>>,
     quarantined_inbound: HashSet<ConnectionId>,
+    cleanup_failures: HashMap<ConnectionId, CoordinatorError>,
 }
 
 impl From<WireCodecError> for SecureConnectionManagerError {
@@ -186,6 +187,7 @@ impl<'a> SecureConnectionManager<'a> {
             coordinator,
             connections: HashMap::new(),
             quarantined_inbound: HashSet::new(),
+            cleanup_failures: HashMap::new(),
         }
     }
 
@@ -198,6 +200,20 @@ impl<'a> SecureConnectionManager<'a> {
     /// inbound transports that could not be closed.
     pub fn connection_count(&self) -> usize {
         self.connections.len() + self.quarantined_inbound.len()
+    }
+
+    /// Current transport-close failures for connections still retained.
+    ///
+    /// Each retained connection has at most one current cleanup failure.
+    /// Successful close or retry removes its entry.
+    pub fn cleanup_failures(&self) -> Vec<(ConnectionId, CoordinatorError)> {
+        let mut failures: Vec<_> = self
+            .cleanup_failures
+            .iter()
+            .map(|(id, error)| (*id, *error))
+            .collect();
+        failures.sort_by_key(|(id, _)| id.as_u64());
+        failures
     }
 
     /// IDs of candidates currently retained by the discovery coordinator.
@@ -304,8 +320,14 @@ impl<'a> SecureConnectionManager<'a> {
         })();
 
         if let Err(error) = result {
-            if self.coordinator.close_connection(connection_id).is_err() {
-                self.quarantined_inbound.insert(connection_id);
+            match self.coordinator.close_connection(connection_id) {
+                Ok(()) => {
+                    self.cleanup_failures.remove(&connection_id);
+                }
+                Err(close_error) => {
+                    self.quarantined_inbound.insert(connection_id);
+                    self.cleanup_failures.insert(connection_id, close_error);
+                }
             }
             return Err(error);
         }
@@ -560,8 +582,16 @@ impl<'a> SecureConnectionManager<'a> {
             false
         };
 
-        if should_close && self.coordinator.close_connection(connection_id).is_ok() {
-            self.connections.remove(&connection_id);
+        if should_close {
+            match self.coordinator.close_connection(connection_id) {
+                Ok(()) => {
+                    self.connections.remove(&connection_id);
+                    self.cleanup_failures.remove(&connection_id);
+                }
+                Err(error) => {
+                    self.cleanup_failures.insert(connection_id, error);
+                }
+            }
         }
     }
 
@@ -621,10 +651,12 @@ impl<'a> SecureConnectionManager<'a> {
         match self.coordinator.close_connection(connection_id) {
             Ok(()) => {
                 self.connections.remove(&connection_id);
+                self.cleanup_failures.remove(&connection_id);
                 Ok(())
             }
             Err(error) => {
                 managed.quarantined = true;
+                self.cleanup_failures.insert(connection_id, error);
                 Err(SecureConnectionManagerError::Coordinator(error))
             }
         }
@@ -649,11 +681,13 @@ impl<'a> SecureConnectionManager<'a> {
             match self.coordinator.close_connection(connection_id) {
                 Ok(()) => {
                     self.connections.remove(&connection_id);
+                    self.cleanup_failures.remove(&connection_id);
                 }
                 Err(error) => {
                     if let Some(managed) = self.connections.get_mut(&connection_id) {
                         managed.quarantined = true;
                     }
+                    self.cleanup_failures.insert(connection_id, error);
                     failures.push((connection_id, error));
                 }
             }
@@ -663,8 +697,12 @@ impl<'a> SecureConnectionManager<'a> {
             match self.coordinator.close_connection(connection_id) {
                 Ok(()) => {
                     self.quarantined_inbound.remove(&connection_id);
+                    self.cleanup_failures.remove(&connection_id);
                 }
-                Err(error) => failures.push((connection_id, error)),
+                Err(error) => {
+                    self.cleanup_failures.insert(connection_id, error);
+                    failures.push((connection_id, error));
+                }
             }
         }
 
@@ -683,6 +721,7 @@ impl<'a> SecureConnectionManager<'a> {
         if self.quarantined_inbound.contains(&connection_id) {
             self.coordinator.close_connection(connection_id)?;
             self.quarantined_inbound.remove(&connection_id);
+            self.cleanup_failures.remove(&connection_id);
             return Ok(());
         }
 
@@ -698,6 +737,7 @@ impl<'a> SecureConnectionManager<'a> {
 
         self.coordinator.close_connection(connection_id)?;
         self.connections.remove(&connection_id);
+        self.cleanup_failures.remove(&connection_id);
         Ok(())
     }
 }
@@ -2042,6 +2082,16 @@ mod tests {
         assert_eq!(control.close_calls.get(), 1);
         assert_eq!(manager.connection_count(), 1);
         assert_eq!(
+            manager.cleanup_failures(),
+            vec![(
+                retained_id,
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id: retained_id,
+                    error: TransportError::IoFailure,
+                },
+            )]
+        );
+        assert_eq!(
             manager.connection_state(retained_id),
             Some(ManagedConnectionStateV2::Quarantined)
         );
@@ -2060,6 +2110,7 @@ mod tests {
 
         assert_eq!(control.close_calls.get(), 2);
         assert_eq!(manager.connection_count(), 0);
+        assert!(manager.cleanup_failures().is_empty());
         assert_eq!(manager.connection_state(retained_id), None);
     }
 
@@ -2485,11 +2536,22 @@ mod tests {
         );
         assert_eq!(manager.connection_count(), 1);
         assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(
+            manager.cleanup_failures(),
+            vec![(
+                connection_id,
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id,
+                    error: TransportError::IoFailure,
+                },
+            )]
+        );
 
         manager.retry_quarantined_close(connection_id).unwrap();
 
         assert_eq!(control.close_calls.get(), 2);
         assert_eq!(manager.connection_count(), 0);
+        assert!(manager.cleanup_failures().is_empty());
         assert_eq!(manager.connection_state(connection_id), None);
         assert_eq!(manager.security_session_state(connection_id), None);
     }
