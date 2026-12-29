@@ -9,3 +9,7 @@ __pycache__/
 
 # Rust build output
 /target/
+
+# Nested Rust build output and standalone library lockfiles
+**/target/
+/crates/byngonet-security/Cargo.lock
