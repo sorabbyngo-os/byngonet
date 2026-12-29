@@ -839,11 +839,11 @@ mod tests {
 
         fn close(&mut self) -> Result<(), TransportError> {
             if !self.closed {
-                self.closed = true;
                 self.tls
                     .sock
                     .shutdown(Shutdown::Both)
                     .map_err(|_| TransportError::IoFailure)?;
+                self.closed = true;
             }
             Ok(())
         }
