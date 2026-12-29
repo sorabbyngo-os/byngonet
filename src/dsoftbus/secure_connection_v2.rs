@@ -630,6 +630,51 @@ impl<'a> SecureConnectionManager<'a> {
         }
     }
 
+    /// Attempt to close every managed and cleanup-only inbound transport.
+    ///
+    /// Successful closes are removed. Failed closes remain tracked and
+    /// quarantined so callers can retry them with `retry_quarantined_close`.
+    /// Every retained connection is attempted even when an earlier close fails.
+    pub fn shutdown_connections(&mut self) -> Result<(), Vec<(ConnectionId, CoordinatorError)>> {
+        let managed_ids: Vec<ConnectionId> = self.connections.keys().copied().collect();
+        let inbound_ids: Vec<ConnectionId> = self.quarantined_inbound.iter().copied().collect();
+
+        let mut failures = Vec::new();
+
+        for connection_id in managed_ids {
+            if let Some(managed) = self.connections.get_mut(&connection_id) {
+                managed.session.close();
+            }
+
+            match self.coordinator.close_connection(connection_id) {
+                Ok(()) => {
+                    self.connections.remove(&connection_id);
+                }
+                Err(error) => {
+                    if let Some(managed) = self.connections.get_mut(&connection_id) {
+                        managed.quarantined = true;
+                    }
+                    failures.push((connection_id, error));
+                }
+            }
+        }
+
+        for connection_id in inbound_ids {
+            match self.coordinator.close_connection(connection_id) {
+                Ok(()) => {
+                    self.quarantined_inbound.remove(&connection_id);
+                }
+                Err(error) => failures.push((connection_id, error)),
+            }
+        }
+
+        if failures.is_empty() {
+            Ok(())
+        } else {
+            Err(failures)
+        }
+    }
+
     /// Retry closing a transport whose earlier close attempt failed.
     pub fn retry_quarantined_close(
         &mut self,
@@ -2019,6 +2064,56 @@ mod tests {
     }
 
     #[test]
+    fn shutdown_closes_cleanup_only_inbound_connection() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let peer_identity = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+
+        let message = encoded_initiator_hello(&peer_identity, &local_identity);
+        let control = InboundTransportControl::default();
+        control.receive_failures.set(1);
+        control.close_failures.set(1);
+
+        let transport = InboundTransportProbe::new(message, control.clone());
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let result = manager
+            .accept_inbound_transport(Box::new(transport), Instant::now() + Duration::from_secs(5));
+
+        let retained_id = ConnectionId::new(1);
+
+        assert!(matches!(
+            result,
+            Err(SecureConnectionManagerError::Coordinator(
+                CoordinatorError::ConnectionReceiveFailed {
+                    connection_id,
+                    error: TransportError::IoFailure,
+                }
+            )) if connection_id == retained_id
+        ));
+        assert_eq!(control.receive_calls.get(), 1);
+        assert_eq!(control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(retained_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(manager.security_session_state(retained_id), None);
+
+        manager
+            .shutdown_connections()
+            .expect("shutdown should close the retained cleanup-only transport");
+
+        assert_eq!(control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(retained_id), None);
+        assert_eq!(manager.security_session_state(retained_id), None);
+    }
+
+    #[test]
     fn retains_failed_inbound_close_for_retry() {
         let directory = TestDirectory::new();
         let provider = Arc::new(MemoryProvider::new());
@@ -2145,6 +2240,85 @@ mod tests {
         assert_eq!(control.receive_calls.get(), 2);
         assert_eq!(manager.connection_state(id), None);
         assert_eq!(manager.security_session_state(id), None);
+    }
+
+    #[test]
+    fn shutdown_attempts_all_connections_and_retains_failed_close_for_retry() {
+        let directory = TestDirectory::new();
+        let provider = Arc::new(MemoryProvider::new());
+        let trust_store = PeerTrustStoreV2::open(directory.path(), provider).unwrap();
+        let local_identity = PersistentIdentityV2::generate(1_800_000_000_000).unwrap();
+        let first_peer = PersistentIdentityV2::generate(1_800_000_000_001).unwrap();
+        let second_peer = PersistentIdentityV2::generate(1_800_000_000_002).unwrap();
+
+        trust_store
+            .approve(first_peer.statement(), 1_800_000_000_003)
+            .unwrap();
+        trust_store
+            .approve(second_peer.statement(), 1_800_000_000_004)
+            .unwrap();
+
+        let first_control = InboundTransportControl::default();
+        let second_control = InboundTransportControl::default();
+        let first_message = encoded_initiator_hello(&first_peer, &local_identity);
+        let second_message = encoded_initiator_hello(&second_peer, &local_identity);
+
+        let mut manager =
+            SecureConnectionManager::new(&local_identity, &trust_store, inbound_test_coordinator());
+
+        let first_id = manager
+            .accept_inbound_transport(
+                Box::new(InboundTransportProbe::new(
+                    first_message,
+                    first_control.clone(),
+                )),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+
+        let second_id = manager
+            .accept_inbound_transport(
+                Box::new(InboundTransportProbe::new(
+                    second_message,
+                    second_control.clone(),
+                )),
+                Instant::now() + Duration::from_secs(5),
+            )
+            .unwrap();
+
+        first_control.close_failures.set(1);
+
+        let failures = manager
+            .shutdown_connections()
+            .expect_err("one failed close should be reported");
+
+        assert_eq!(
+            failures,
+            vec![(
+                first_id,
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id: first_id,
+                    error: TransportError::IoFailure,
+                },
+            )]
+        );
+
+        assert_eq!(first_control.close_calls.get(), 1);
+        assert_eq!(second_control.close_calls.get(), 1);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(first_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(manager.connection_state(second_id), None);
+
+        manager
+            .retry_quarantined_close(first_id)
+            .expect("failed shutdown close should be retryable");
+
+        assert_eq!(first_control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 0);
+        assert_eq!(manager.connection_state(first_id), None);
     }
 
     #[test]
