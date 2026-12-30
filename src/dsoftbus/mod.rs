@@ -9,6 +9,7 @@ pub mod explicit_address_backend_v2;
 pub mod secure_connection_v2;
 pub mod security_session_v2;
 pub mod tcp_tls_connector_v2;
+pub mod tcp_tls_listener_v2;
 
 pub use security_session_v2::{
     OutboundMessageV2, OutboundSubmissionTokenV2, SecurityMessageV2, SecuritySessionErrorV2,
