@@ -512,6 +512,76 @@ mod tests {
     }
 
     #[test]
+    fn rejects_session_offer_when_any_authenticated_field_changes() {
+        let (sender, sender_key) = fixture(0x3A, 0x4A);
+        let (peer, _) = fixture(0x3B, 0x4B);
+        let (other_peer, _) = fixture(0x3C, 0x4C);
+        let (other_sender, _) = fixture(0x3D, 0x4D);
+
+        let sender_id = *sender.node_id();
+        let peer_id = *peer.node_id();
+        let other_sender_id = *other_sender.node_id();
+
+        let handshake_digest = [0x80; 32];
+        let ephemeral_public_key = [0x81; 32];
+        let nonce = [0x82; 32];
+
+        let context = SessionOfferContextV2 {
+            sender: &sender,
+            peer: &peer,
+            protocol_version: 2,
+            sender_node_id: &sender_id,
+            peer_node_id: &peer_id,
+            handshake_digest: &handshake_digest,
+            ephemeral_public_key: &ephemeral_public_key,
+            nonce: &nonce,
+        };
+
+        let signature = sign_session_offer_v2(&context, &sender_key).unwrap();
+        verify_session_offer_v2(&context, &signature).unwrap();
+
+        let changed_digest = [0x83; 32];
+        let changed_ephemeral_key = [0x84; 32];
+        let changed_nonce = [0x85; 32];
+
+        let changed_contexts = [
+            SessionOfferContextV2 {
+                protocol_version: 3,
+                ..context
+            },
+            SessionOfferContextV2 {
+                sender: &other_sender,
+                sender_node_id: &other_sender_id,
+                ..context
+            },
+            SessionOfferContextV2 {
+                peer: &other_peer,
+                peer_node_id: other_peer.node_id(),
+                ..context
+            },
+            SessionOfferContextV2 {
+                handshake_digest: &changed_digest,
+                ..context
+            },
+            SessionOfferContextV2 {
+                ephemeral_public_key: &changed_ephemeral_key,
+                ..context
+            },
+            SessionOfferContextV2 {
+                nonce: &changed_nonce,
+                ..context
+            },
+        ];
+
+        for changed_context in &changed_contexts {
+            assert!(
+                verify_session_offer_v2(changed_context, &signature).is_err(),
+                "changed authenticated session-offer field was accepted"
+            );
+        }
+    }
+
+    #[test]
     fn rejects_session_offer_with_wrong_peer_id() {
         let (sender, sender_key) = fixture(0x3A, 0x4A);
         let (peer, _) = fixture(0x3B, 0x4B);
