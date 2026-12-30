@@ -188,6 +188,11 @@ impl SyncEngine {
         self.operations.len()
     }
 
+    /// Iterates over every known operation, including stale operations.
+    pub fn operation_records(&self) -> impl Iterator<Item = &SyncRecord> {
+        self.operations.values()
+    }
+
     pub fn resource_count(&self) -> usize {
         self.versions.len()
     }
