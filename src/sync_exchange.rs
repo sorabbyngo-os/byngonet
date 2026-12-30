@@ -1,8 +1,12 @@
 //! Bounded, journal-backed synchronization operation exchange.
 
+use crate::dsoftbus::connector_v2::ConnectionId;
+use crate::network_runtime::NetworkRuntime;
 use crate::sync::{OperationId, SyncApplyOutcome, SyncEngine, SyncError, SyncRecord};
 use crate::sync_journal::{JournalError, SyncJournal};
 use crate::sync_reconcile::MAX_RECONCILIATION_OPERATIONS;
+use crate::sync_wire::{SyncChannelError, SyncWireBatch, receive_sync_batch, send_sync_batch};
+use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExchangeError {
@@ -70,6 +74,50 @@ pub fn receive_operations(
     }
 
     Ok(outcomes)
+}
+
+#[derive(Debug)]
+pub enum SyncExchangeChannelError {
+    Exchange(ExchangeError),
+    Channel(SyncChannelError),
+}
+
+impl From<ExchangeError> for SyncExchangeChannelError {
+    fn from(error: ExchangeError) -> Self {
+        Self::Exchange(error)
+    }
+}
+
+impl From<SyncChannelError> for SyncExchangeChannelError {
+    fn from(error: SyncChannelError) -> Self {
+        Self::Channel(error)
+    }
+}
+
+/// Sends the exact operations requested by reconciliation.
+pub fn send_requested_operations(
+    runtime: &mut NetworkRuntime<'_>,
+    connection_id: ConnectionId,
+    journal: &SyncJournal,
+    requested: &[OperationId],
+    deadline: Instant,
+) -> Result<(), SyncExchangeChannelError> {
+    let records = export_requested(journal, requested)?;
+    let batch = SyncWireBatch { records };
+    send_sync_batch(runtime, connection_id, &batch, deadline)?;
+    Ok(())
+}
+
+/// Receives a wire batch and durably applies its operations.
+pub fn receive_sync_operations(
+    runtime: &mut NetworkRuntime<'_>,
+    connection_id: ConnectionId,
+    journal: &mut SyncJournal,
+    engine: &mut SyncEngine,
+    deadline: Instant,
+) -> Result<Vec<SyncApplyOutcome>, SyncExchangeChannelError> {
+    let batch = receive_sync_batch(runtime, connection_id, deadline)?;
+    Ok(receive_operations(journal, engine, batch.records)?)
 }
 
 #[cfg(test)]

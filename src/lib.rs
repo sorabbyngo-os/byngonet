@@ -29,6 +29,7 @@ pub mod sync_delivery;
 pub mod sync_exchange;
 pub mod sync_journal;
 pub mod sync_reconcile;
+pub mod sync_wire;
 
 pub mod transfer;
 
