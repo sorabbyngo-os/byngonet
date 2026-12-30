@@ -297,7 +297,7 @@ impl PersistentIdentityV2 {
         output.extend_from_slice(&(PAYLOAD_LENGTH as u32).to_be_bytes());
         output.extend_from_slice(self.node_id.as_bytes());
 
-        let seed = Zeroizing::new(self.key_pair.persistence_seed());
+        let seed = self.key_pair.persistence_seed();
         output.extend_from_slice(&seed[..]);
 
         let statement = self.statement.to_bytes();

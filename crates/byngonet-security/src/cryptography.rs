@@ -91,10 +91,10 @@ impl DeviceKeyPair {
         &self.public_key
     }
 
-    /// Return a temporary copy of the private seed for protected persistence.
-    /// Callers must zeroize the returned copy as soon as possible.
-    pub(crate) fn persistence_seed(&self) -> [u8; 32] {
-        self.signing_key.to_bytes()
+    /// Return a temporary zeroizing copy of the private seed for protected persistence.
+    /// The returned seed is cleared automatically when dropped.
+    pub(crate) fn persistence_seed(&self) -> Zeroizing<[u8; 32]> {
+        Zeroizing::new(self.signing_key.to_bytes())
     }
 
     pub const fn key_id(&self) -> KeyId {
