@@ -1608,6 +1608,13 @@ mod tests {
         )
     }
 
+    fn assert_application_session_keys_zeroized(session: &ApplicationSessionV2) {
+        assert_eq!(*session.send_key, [0u8; 32]);
+        assert_eq!(*session.receive_key, [0u8; 32]);
+        assert_eq!(*session.send_nonce_prefix, [0u8; 4]);
+        assert_eq!(*session.receive_nonce_prefix, [0u8; 4]);
+    }
+
     #[test]
     fn completes_three_message_confirmation_for_both_roles() {
         let (mut initiator, mut responder) = paired_confirmation_states();
@@ -2026,6 +2033,7 @@ mod tests {
 
         assert_eq!(responder.receive_sequence, Some(0));
         assert!(!responder.is_active());
+        assert_application_session_keys_zeroized(&responder);
     }
 
     #[test]
@@ -2036,6 +2044,7 @@ mod tests {
         responder.close();
 
         assert!(!responder.is_active());
+        assert_application_session_keys_zeroized(&responder);
 
         assert!(matches!(
             responder.decrypt(&message),
@@ -2065,6 +2074,7 @@ mod tests {
         ));
 
         assert!(!initiator.is_active());
+        assert_application_session_keys_zeroized(&initiator);
 
         assert!(matches!(
             initiator.encrypt(1, b"retry"),
@@ -2093,6 +2103,7 @@ mod tests {
             Err(SessionErrorV2::ApplicationSequenceExhausted)
         ));
         assert!(!responder.is_active());
+        assert_application_session_keys_zeroized(&responder);
 
         assert!(matches!(
             responder.decrypt(&final_message),
