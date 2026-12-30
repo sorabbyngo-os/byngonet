@@ -6,6 +6,12 @@
 
 pub mod framing;
 
+/// Request ID generation and response correlation.
+pub mod correlation;
+
+/// Versioned Protobuf IPC message envelopes.
+pub mod protocol;
+
 /// Linux Unix Domain Socket transport and peer credentials.
 #[cfg(target_os = "linux")]
 pub mod transport;

@@ -2,6 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod core_server;
+pub mod core_service;
+
 pub mod dsoftbus;
 
 pub use dsoftbus::{

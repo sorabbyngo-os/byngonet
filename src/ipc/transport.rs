@@ -4,6 +4,7 @@
 //! transport boundary. They do not replace service-side authorization.
 
 use crate::ipc::framing::{self, FrameError};
+use crate::ipc::protocol::{IpcEnvelope, IpcProtocolError};
 use std::io;
 use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::{UnixListener, UnixStream};
@@ -15,6 +16,36 @@ pub struct PeerCredentials {
     pub pid: i32,
     pub uid: u32,
     pub gid: u32,
+}
+
+/// Errors encountered while exchanging typed IPC messages.
+#[derive(Debug)]
+pub enum IpcConnectionError {
+    Frame(FrameError),
+    Protocol(IpcProtocolError),
+}
+
+impl std::fmt::Display for IpcConnectionError {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Frame(error) => write!(formatter, "IPC framing error: {error}"),
+            Self::Protocol(error) => write!(formatter, "IPC protocol error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for IpcConnectionError {}
+
+impl From<FrameError> for IpcConnectionError {
+    fn from(error: FrameError) -> Self {
+        Self::Frame(error)
+    }
+}
+
+impl From<IpcProtocolError> for IpcConnectionError {
+    fn from(error: IpcProtocolError) -> Self {
+        Self::Protocol(error)
+    }
 }
 
 /// A connected local IPC stream with its kernel-reported peer identity.
@@ -45,6 +76,22 @@ impl IpcConnection {
     /// Writes one bounded IPC frame.
     pub fn write_frame(&mut self, payload: &[u8]) -> Result<(), FrameError> {
         framing::write_frame(&mut self.stream, payload)
+    }
+
+    /// Reads and validates one versioned Protobuf IPC message.
+    pub fn read_message(&mut self) -> Result<Option<IpcEnvelope>, IpcConnectionError> {
+        let Some(frame) = self.read_frame()? else {
+            return Ok(None);
+        };
+
+        Ok(Some(IpcEnvelope::decode(&frame)?))
+    }
+
+    /// Encodes and writes one validated versioned Protobuf IPC message.
+    pub fn write_message(&mut self, message: &IpcEnvelope) -> Result<(), IpcConnectionError> {
+        let encoded = message.encode()?;
+        self.write_frame(&encoded)?;
+        Ok(())
     }
 }
 
@@ -99,6 +146,11 @@ impl IpcListener {
             device: metadata.dev(),
             inode: metadata.ino(),
         })
+    }
+
+    /// Configures whether accepting connections blocks.
+    pub fn set_nonblocking(&self, nonblocking: bool) -> io::Result<()> {
+        self.listener.set_nonblocking(nonblocking)
     }
 
     /// Accepts a connection and obtains its kernel-reported peer credentials.
@@ -279,6 +331,34 @@ mod tests {
 
         client.join().unwrap();
         assert_eq!(received.as_deref(), Some(b"byngonet-ipc-test".as_slice()));
+    }
+
+    #[test]
+    fn exchanges_typed_messages_over_socket() {
+        use crate::ipc::protocol::{IpcEnvelope, IpcMessageType};
+
+        let directory = TestDirectory::new();
+        let listener = IpcListener::bind(directory.socket()).unwrap();
+        let client_path = listener.path().to_path_buf();
+
+        let client = std::thread::spawn(move || {
+            let mut connection = connect(client_path).unwrap();
+            let message = IpcEnvelope::new(
+                IpcMessageType::Request,
+                [0x42; 16],
+                b"typed ipc request".to_vec(),
+            );
+            connection.write_message(&message).unwrap();
+        });
+
+        let mut server = listener.accept().unwrap();
+        let received = server.read_message().unwrap().unwrap();
+
+        client.join().unwrap();
+
+        assert_eq!(received.kind().unwrap(), IpcMessageType::Request);
+        assert_eq!(received.request_id, vec![0x42; 16]);
+        assert_eq!(received.payload, b"typed ipc request");
     }
 
     #[test]
