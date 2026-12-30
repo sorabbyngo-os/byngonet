@@ -1805,6 +1805,37 @@ mod tests {
     }
 
     #[test]
+    fn rejects_modified_responder_stage2_confirmation_metadata() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let mut stage2 = responder_stage2(&mut initiator, &mut responder);
+        stage2.transcript_digest[0] ^= 1;
+
+        assert!(matches!(
+            initiator.process_initiator_stage2(&stage2),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+
+        assert!(!initiator.is_confirmed());
+    }
+
+    #[test]
+    fn rejects_modified_initiator_stage3_confirmation_metadata() {
+        let (mut initiator, mut responder) = paired_confirmation_states();
+
+        let stage2 = responder_stage2(&mut initiator, &mut responder);
+        let mut stage3 = initiator.process_initiator_stage2(&stage2).unwrap();
+        stage3.session_id[0] ^= 1;
+
+        assert!(matches!(
+            responder.process_responder_stage3(&stage3),
+            Err(SessionErrorV2::InvalidConfirmationMessage)
+        ));
+
+        assert!(!responder.is_confirmed());
+    }
+
+    #[test]
     fn rejects_confirmation_message_from_another_session() {
         let (mut initiator_a, _responder_a) = paired_confirmation_states();
         let (_initiator_b, mut responder_b) = paired_confirmation_states();
