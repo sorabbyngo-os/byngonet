@@ -242,6 +242,22 @@ impl SyncJournal {
         })
     }
 
+    /// Rebuilds the complete causal sync state from the durable journal.
+    ///
+    /// Acknowledged operations are replayed too: acknowledgement affects
+    /// delivery bookkeeping, not the causal history of a resource.
+    pub fn recover_engine(&self) -> Result<crate::sync::SyncEngine, JournalError> {
+        let mut engine = crate::sync::SyncEngine::new();
+
+        for event in &self.events {
+            if let JournalEvent::Operation(record) = event {
+                engine.apply(record.clone())?;
+            }
+        }
+
+        Ok(engine)
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }
@@ -597,6 +613,56 @@ mod tests {
             kind: SyncRecordKind::Update,
             payload: Some(b"journal payload".to_vec()),
         }
+    }
+
+    #[test]
+    fn recovers_resolved_conflict_after_restart() {
+        use crate::sync_conflict::SyncConflictResolver;
+
+        let path = temp_path("resolved-conflict-recovery");
+
+        let first = test_record();
+        let second_node = [8u8; 32];
+        let mut second_version = VersionVector::new();
+        second_version.increment(second_node).unwrap();
+
+        let second = SyncRecord {
+            operation_id: [10u8; 16],
+            resource_id: first.resource_id.clone(),
+            origin: second_node,
+            version: second_version,
+            kind: SyncRecordKind::Update,
+            payload: Some(b"concurrent payload".to_vec()),
+        };
+
+        let mut engine = crate::sync::SyncEngine::new();
+        engine.apply(first.clone()).unwrap();
+        engine.apply(second.clone()).unwrap();
+
+        let resolution = SyncConflictResolver::resolve(
+            &mut engine,
+            &first.resource_id,
+            first.operation_id,
+            [11u8; 16],
+            [11u8; 32],
+        )
+        .unwrap();
+
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            journal.append_operation(first).unwrap();
+            journal.append_operation(second).unwrap();
+            journal.append_operation(resolution).unwrap();
+        }
+
+        let journal = SyncJournal::open(&path).unwrap();
+        let recovered = journal.recover_engine().unwrap();
+
+        assert_eq!(recovered.tracked_operations(), 3);
+        assert!(SyncConflictResolver::inspect(&recovered, &test_record().resource_id).is_none());
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
