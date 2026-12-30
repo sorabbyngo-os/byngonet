@@ -24,6 +24,7 @@ pub mod network_runtime;
 pub mod bootstrap;
 
 pub mod sync;
+pub mod sync_delivery;
 pub mod sync_journal;
 
 pub mod transfer;

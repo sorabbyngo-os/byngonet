@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 
@@ -14,6 +15,7 @@ use crate::sync::{
     MAX_SYNC_PAYLOAD_BYTES, OperationId, ResourceId, SyncError, SyncRecord, SyncRecordKind,
     VersionVector,
 };
+use crate::sync_delivery::{DeliveryError, DeliveryRecord, DeliveryState, RetryPolicy};
 
 const JOURNAL_SCHEMA_VERSION: u32 = 1;
 const MAX_FRAME_BYTES: usize = MAX_SYNC_PAYLOAD_BYTES + 16 * 1024;
@@ -22,12 +24,12 @@ const MAX_FRAME_BYTES: usize = MAX_SYNC_PAYLOAD_BYTES + 16 * 1024;
 struct JournalFrame {
     #[prost(uint32, tag = "1")]
     schema_version: u32,
-    #[prost(oneof = "journal_frame::Event", tags = "2, 3")]
+    #[prost(oneof = "journal_frame::Event", tags = "2, 3, 4")]
     event: Option<journal_frame::Event>,
 }
 
 mod journal_frame {
-    use super::{JournalAcknowledgement, JournalOperation};
+    use super::{JournalAcknowledgement, JournalDelivery, JournalOperation};
     use prost::Oneof;
 
     #[derive(Clone, PartialEq, Oneof)]
@@ -36,6 +38,8 @@ mod journal_frame {
         Operation(JournalOperation),
         #[prost(message, tag = "3")]
         Acknowledgement(JournalAcknowledgement),
+        #[prost(message, tag = "4")]
+        Delivery(JournalDelivery),
     }
 }
 
@@ -53,6 +57,8 @@ struct JournalOperation {
     kind: u32,
     #[prost(bytes = "vec", optional, tag = "6")]
     payload: Option<Vec<u8>>,
+    #[prost(uint64, tag = "7")]
+    created_at_ms: u64,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -69,6 +75,20 @@ struct JournalAcknowledgement {
     operation_id: Vec<u8>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct JournalDelivery {
+    #[prost(bytes = "vec", tag = "1")]
+    operation_id: Vec<u8>,
+    #[prost(uint32, tag = "2")]
+    state: u32,
+    #[prost(uint64, tag = "3")]
+    created_at_ms: u64,
+    #[prost(uint32, tag = "4")]
+    attempts: u32,
+    #[prost(uint64, optional, tag = "5")]
+    next_attempt_at_ms: Option<u64>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JournalError {
     Io(String),
@@ -79,6 +99,8 @@ pub enum JournalError {
     OperationIdCollision,
     UnknownOperation,
     AlreadyAcknowledged,
+    InvalidDeliveryState,
+    Delivery(DeliveryError),
 }
 
 impl From<std::io::Error> for JournalError {
@@ -97,6 +119,7 @@ impl From<SyncError> for JournalError {
 pub enum JournalEvent {
     Operation(SyncRecord),
     Acknowledgement(OperationId),
+    Delivery(DeliveryRecord),
 }
 
 pub struct SyncJournal {
@@ -105,6 +128,7 @@ pub struct SyncJournal {
     events: Vec<JournalEvent>,
     operations: BTreeMap<OperationId, SyncRecord>,
     acknowledgements: BTreeSet<OperationId>,
+    deliveries: BTreeMap<OperationId, DeliveryRecord>,
 }
 
 impl SyncJournal {
@@ -124,6 +148,7 @@ impl SyncJournal {
         let mut events = Vec::new();
         let mut operations = BTreeMap::new();
         let mut acknowledgements = BTreeSet::new();
+        let mut deliveries = BTreeMap::new();
 
         let mut bytes = Vec::new();
         file.read_to_end(&mut bytes)?;
@@ -164,6 +189,7 @@ impl SyncJournal {
 
             match frame.event.ok_or(JournalError::InvalidFrame)? {
                 journal_frame::Event::Operation(encoded) => {
+                    let created_at_ms = encoded.created_at_ms;
                     let record = decode_operation(encoded)?;
                     let id = record.operation_id;
 
@@ -173,6 +199,7 @@ impl SyncJournal {
                         }
                     } else {
                         operations.insert(id, record.clone());
+                        deliveries.insert(id, DeliveryRecord::new(id, created_at_ms));
                         events.push(JournalEvent::Operation(record));
                     }
                 }
@@ -187,6 +214,21 @@ impl SyncJournal {
                         events.push(JournalEvent::Acknowledgement(id));
                     }
                 }
+                journal_frame::Event::Delivery(encoded) => {
+                    let record = decode_delivery(encoded)?;
+                    let id = record.operation_id;
+                    let previous = deliveries.get(&id).ok_or(JournalError::UnknownOperation)?;
+
+                    if !previous.state.can_transition_to(record.state)
+                        || record.created_at_ms != previous.created_at_ms
+                        || record.attempts < previous.attempts
+                    {
+                        return Err(JournalError::InvalidDeliveryState);
+                    }
+
+                    deliveries.insert(id, record.clone());
+                    events.push(JournalEvent::Delivery(record));
+                }
             }
         }
 
@@ -196,6 +238,7 @@ impl SyncJournal {
             events,
             operations,
             acknowledgements,
+            deliveries,
         })
     }
 
@@ -222,6 +265,100 @@ impl SyncJournal {
         &self.events
     }
 
+    pub fn delivery(&self, id: &OperationId) -> Option<&DeliveryRecord> {
+        self.deliveries.get(id)
+    }
+
+    pub fn transition_delivery(
+        &mut self,
+        id: OperationId,
+        next: DeliveryState,
+    ) -> Result<(), JournalError> {
+        let mut updated = self
+            .deliveries
+            .get(&id)
+            .cloned()
+            .ok_or(JournalError::UnknownOperation)?;
+
+        updated.transition(next).map_err(JournalError::Delivery)?;
+
+        self.persist_delivery(updated)
+    }
+
+    pub fn record_transmission(&mut self, id: OperationId) -> Result<(), JournalError> {
+        let mut updated = self
+            .deliveries
+            .get(&id)
+            .cloned()
+            .ok_or(JournalError::UnknownOperation)?;
+
+        updated
+            .record_transmission()
+            .map_err(JournalError::Delivery)?;
+
+        self.persist_delivery(updated)
+    }
+
+    pub fn schedule_retry(
+        &mut self,
+        id: OperationId,
+        policy: RetryPolicy,
+        now_ms: u64,
+    ) -> Result<u64, JournalError> {
+        let mut updated = self
+            .deliveries
+            .get(&id)
+            .cloned()
+            .ok_or(JournalError::UnknownOperation)?;
+
+        let next = updated
+            .schedule_retry(policy, now_ms)
+            .map_err(JournalError::Delivery)?;
+
+        self.persist_delivery(updated)?;
+        Ok(next)
+    }
+
+    pub fn expire_deliveries(
+        &mut self,
+        policy: RetryPolicy,
+        now_ms: u64,
+    ) -> Result<usize, JournalError> {
+        let ids: Vec<OperationId> = self.deliveries.keys().copied().collect();
+        let mut expired = 0;
+
+        for id in ids {
+            let mut updated = self
+                .deliveries
+                .get(&id)
+                .cloned()
+                .ok_or(JournalError::UnknownOperation)?;
+
+            if updated
+                .expire_if_due(policy, now_ms)
+                .map_err(JournalError::Delivery)?
+            {
+                self.persist_delivery(updated)?;
+                expired += 1;
+            }
+        }
+
+        Ok(expired)
+    }
+
+    fn persist_delivery(&mut self, record: DeliveryRecord) -> Result<(), JournalError> {
+        let encoded = encode_delivery(&record);
+
+        self.append_frame(JournalFrame {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            event: Some(journal_frame::Event::Delivery(encoded)),
+        })?;
+
+        self.deliveries.insert(record.operation_id, record.clone());
+        self.events.push(JournalEvent::Delivery(record));
+        Ok(())
+    }
+
     pub fn pending_operations(&self) -> Vec<&SyncRecord> {
         self.operations
             .iter()
@@ -231,6 +368,20 @@ impl SyncJournal {
     }
 
     pub fn append_operation(&mut self, record: SyncRecord) -> Result<(), JournalError> {
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+
+        self.append_operation_at(record, created_at_ms)
+    }
+
+    pub fn append_operation_at(
+        &mut self,
+        record: SyncRecord,
+        created_at_ms: u64,
+    ) -> Result<(), JournalError> {
         record.validate()?;
 
         if let Some(existing) = self.operations.get(&record.operation_id) {
@@ -241,12 +392,16 @@ impl SyncJournal {
             };
         }
 
-        let encoded = encode_operation(&record);
+        let encoded = encode_operation(&record, created_at_ms);
         self.append_frame(JournalFrame {
             schema_version: JOURNAL_SCHEMA_VERSION,
             event: Some(journal_frame::Event::Operation(encoded)),
         })?;
 
+        self.deliveries.insert(
+            record.operation_id,
+            DeliveryRecord::new(record.operation_id, created_at_ms),
+        );
         self.operations.insert(record.operation_id, record.clone());
         self.events.push(JournalEvent::Operation(record));
         Ok(())
@@ -292,7 +447,7 @@ impl SyncJournal {
     }
 }
 
-fn encode_operation(record: &SyncRecord) -> JournalOperation {
+fn encode_operation(record: &SyncRecord, created_at_ms: u64) -> JournalOperation {
     JournalOperation {
         operation_id: record.operation_id.to_vec(),
         resource_id: record.resource_id.as_bytes().to_vec(),
@@ -311,6 +466,7 @@ fn encode_operation(record: &SyncRecord) -> JournalOperation {
             SyncRecordKind::Tombstone => 2,
         },
         payload: record.payload.clone(),
+        created_at_ms,
     }
 }
 
@@ -361,6 +517,51 @@ fn decode_operation(encoded: JournalOperation) -> Result<SyncRecord, JournalErro
         .map_err(|_| JournalError::InvalidOperation)?;
 
     Ok(record)
+}
+
+fn encode_delivery(record: &DeliveryRecord) -> JournalDelivery {
+    JournalDelivery {
+        operation_id: record.operation_id.to_vec(),
+        state: match record.state {
+            DeliveryState::Created => 1,
+            DeliveryState::Queued => 2,
+            DeliveryState::Transmitted => 3,
+            DeliveryState::Received => 4,
+            DeliveryState::Accepted => 5,
+            DeliveryState::Rejected => 6,
+            DeliveryState::Completed => 7,
+            DeliveryState::Failed => 8,
+            DeliveryState::Expired => 9,
+            DeliveryState::Cancelled => 10,
+        },
+        created_at_ms: record.created_at_ms,
+        attempts: record.attempts,
+        next_attempt_at_ms: record.next_attempt_at_ms,
+    }
+}
+
+fn decode_delivery(encoded: JournalDelivery) -> Result<DeliveryRecord, JournalError> {
+    let state = match encoded.state {
+        1 => DeliveryState::Created,
+        2 => DeliveryState::Queued,
+        3 => DeliveryState::Transmitted,
+        4 => DeliveryState::Received,
+        5 => DeliveryState::Accepted,
+        6 => DeliveryState::Rejected,
+        7 => DeliveryState::Completed,
+        8 => DeliveryState::Failed,
+        9 => DeliveryState::Expired,
+        10 => DeliveryState::Cancelled,
+        _ => return Err(JournalError::InvalidDeliveryState),
+    };
+
+    Ok(DeliveryRecord {
+        operation_id: decode_operation_id(&encoded.operation_id)?,
+        state,
+        created_at_ms: encoded.created_at_ms,
+        attempts: encoded.attempts,
+        next_attempt_at_ms: encoded.next_attempt_at_ms,
+    })
 }
 
 fn decode_operation_id(bytes: &[u8]) -> Result<OperationId, JournalError> {
@@ -492,6 +693,62 @@ mod tests {
             Err(JournalError::InvalidFrame)
         ));
 
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persists_delivery_state_attempts_and_retry_deadline() {
+        let path = temp_path("delivery-recovery");
+        let policy = RetryPolicy {
+            max_attempts: 5,
+            initial_delay_ms: 1_000,
+            max_delay_ms: 8_000,
+            max_age_ms: 100_000,
+        };
+
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            journal.append_operation_at(test_record(), 100).unwrap();
+            assert_eq!(journal.delivery(&[9u8; 16]).unwrap().created_at_ms, 100);
+
+            journal
+                .transition_delivery([9u8; 16], DeliveryState::Queued)
+                .unwrap();
+            journal.record_transmission([9u8; 16]).unwrap();
+
+            let retry_at = journal.schedule_retry([9u8; 16], policy, 200).unwrap();
+
+            assert_eq!(retry_at, 1_200);
+        }
+
+        let journal = SyncJournal::open(&path).unwrap();
+        let recovered = journal.delivery(&[9u8; 16]).unwrap();
+
+        assert_eq!(recovered.state, DeliveryState::Queued);
+        assert_eq!(recovered.created_at_ms, 100);
+        assert_eq!(recovered.attempts, 1);
+        assert_eq!(recovered.next_attempt_at_ms, Some(1_200));
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persists_initial_delivery_creation_time() {
+        let path = temp_path("delivery-created-at");
+
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            journal.append_operation_at(test_record(), 42_000).unwrap();
+        }
+
+        let journal = SyncJournal::open(&path).unwrap();
+        let delivery = journal.delivery(&[9u8; 16]).unwrap();
+
+        assert_eq!(delivery.state, DeliveryState::Created);
+        assert_eq!(delivery.created_at_ms, 42_000);
+
+        drop(journal);
         std::fs::remove_file(path).unwrap();
     }
 
