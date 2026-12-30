@@ -2207,11 +2207,58 @@ mod tests {
         ));
         assert_eq!(control.receive_calls.get(), 1);
 
-        manager.retry_quarantined_close(retained_id).unwrap();
+        assert_eq!(
+            manager.cleanup_failures(),
+            vec![(
+                retained_id,
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id: retained_id,
+                    error: TransportError::IoFailure,
+                },
+            )]
+        );
+
+        control.close_failures.set(1);
+
+        let retry_error = manager
+            .retry_quarantined_close(retained_id)
+            .expect_err("a failed retry must preserve inbound quarantine");
+
+        assert!(matches!(
+            retry_error,
+            SecureConnectionManagerError::Coordinator(
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id,
+                    error: TransportError::IoFailure,
+                }
+            ) if connection_id == retained_id
+        ));
 
         assert_eq!(control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(retained_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.cleanup_failures(),
+            vec![(
+                retained_id,
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id: retained_id,
+                    error: TransportError::IoFailure,
+                },
+            )]
+        );
+
+        manager
+            .retry_quarantined_close(retained_id)
+            .expect("a later successful retry should clear the failure");
+
+        assert_eq!(control.close_calls.get(), 3);
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.connection_state(retained_id), None);
+        assert!(manager.cleanup_failures().is_empty());
     }
 
     #[test]
