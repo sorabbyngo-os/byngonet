@@ -16,6 +16,9 @@ pub use dsoftbus::{
 /// Shared local IPC framing and transport primitives.
 pub mod ipc;
 
+/// Explicit-address network runtime and secure connection lifecycle.
+pub mod network_runtime;
+
 /// Linux-only startup bootstrap for existing protected stores.
 #[cfg(target_os = "linux")]
 pub mod bootstrap;
