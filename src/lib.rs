@@ -23,6 +23,9 @@ pub mod network_runtime;
 #[cfg(target_os = "linux")]
 pub mod bootstrap;
 
+pub mod sync;
+pub mod sync_journal;
+
 pub mod transfer;
 
 pub mod transfer_storage;

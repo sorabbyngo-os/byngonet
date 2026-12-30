@@ -1,0 +1,513 @@
+//! Durable append-only journal for synchronization operations.
+//!
+//! A successful append is synced to disk before it is reported as durable.
+//! Transport receipt is not equivalent to application acknowledgement.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{File, OpenOptions};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+
+use prost::Message;
+
+use crate::sync::{
+    MAX_SYNC_PAYLOAD_BYTES, OperationId, ResourceId, SyncError, SyncRecord, SyncRecordKind,
+    VersionVector,
+};
+
+const JOURNAL_SCHEMA_VERSION: u32 = 1;
+const MAX_FRAME_BYTES: usize = MAX_SYNC_PAYLOAD_BYTES + 16 * 1024;
+
+#[derive(Clone, PartialEq, Message)]
+struct JournalFrame {
+    #[prost(uint32, tag = "1")]
+    schema_version: u32,
+    #[prost(oneof = "journal_frame::Event", tags = "2, 3")]
+    event: Option<journal_frame::Event>,
+}
+
+mod journal_frame {
+    use super::{JournalAcknowledgement, JournalOperation};
+    use prost::Oneof;
+
+    #[derive(Clone, PartialEq, Oneof)]
+    pub enum Event {
+        #[prost(message, tag = "2")]
+        Operation(JournalOperation),
+        #[prost(message, tag = "3")]
+        Acknowledgement(JournalAcknowledgement),
+    }
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct JournalOperation {
+    #[prost(bytes = "vec", tag = "1")]
+    operation_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    resource_id: Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    origin: Vec<u8>,
+    #[prost(message, repeated, tag = "4")]
+    versions: Vec<JournalVersionEntry>,
+    #[prost(uint32, tag = "5")]
+    kind: u32,
+    #[prost(bytes = "vec", optional, tag = "6")]
+    payload: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct JournalVersionEntry {
+    #[prost(bytes = "vec", tag = "1")]
+    node_id: Vec<u8>,
+    #[prost(uint64, tag = "2")]
+    counter: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct JournalAcknowledgement {
+    #[prost(bytes = "vec", tag = "1")]
+    operation_id: Vec<u8>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalError {
+    Io(String),
+    InvalidFrame,
+    UnsupportedVersion,
+    FrameTooLarge,
+    InvalidOperation,
+    OperationIdCollision,
+    UnknownOperation,
+    AlreadyAcknowledged,
+}
+
+impl From<std::io::Error> for JournalError {
+    fn from(error: std::io::Error) -> Self {
+        Self::Io(error.to_string())
+    }
+}
+
+impl From<SyncError> for JournalError {
+    fn from(_: SyncError) -> Self {
+        Self::InvalidOperation
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum JournalEvent {
+    Operation(SyncRecord),
+    Acknowledgement(OperationId),
+}
+
+pub struct SyncJournal {
+    path: PathBuf,
+    file: File,
+    events: Vec<JournalEvent>,
+    operations: BTreeMap<OperationId, SyncRecord>,
+    acknowledgements: BTreeSet<OperationId>,
+}
+
+impl SyncJournal {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, JournalError> {
+        let path = path.as_ref().to_path_buf();
+
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+
+        let mut file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .append(true)
+            .open(&path)?;
+
+        let mut events = Vec::new();
+        let mut operations = BTreeMap::new();
+        let mut acknowledgements = BTreeSet::new();
+
+        let mut bytes = Vec::new();
+        file.read_to_end(&mut bytes)?;
+
+        let mut offset = 0usize;
+
+        while offset < bytes.len() {
+            if bytes.len() - offset < 4 {
+                return Err(JournalError::InvalidFrame);
+            }
+
+            let length = u32::from_le_bytes(
+                bytes[offset..offset + 4]
+                    .try_into()
+                    .map_err(|_| JournalError::InvalidFrame)?,
+            ) as usize;
+            offset += 4;
+
+            if length == 0 || length > MAX_FRAME_BYTES {
+                return Err(JournalError::FrameTooLarge);
+            }
+
+            let end = offset
+                .checked_add(length)
+                .ok_or(JournalError::InvalidFrame)?;
+
+            if end > bytes.len() {
+                return Err(JournalError::InvalidFrame);
+            }
+
+            let frame = JournalFrame::decode(&bytes[offset..end])
+                .map_err(|_| JournalError::InvalidFrame)?;
+            offset = end;
+
+            if frame.schema_version != JOURNAL_SCHEMA_VERSION {
+                return Err(JournalError::UnsupportedVersion);
+            }
+
+            match frame.event.ok_or(JournalError::InvalidFrame)? {
+                journal_frame::Event::Operation(encoded) => {
+                    let record = decode_operation(encoded)?;
+                    let id = record.operation_id;
+
+                    if let Some(existing) = operations.get(&id) {
+                        if existing != &record {
+                            return Err(JournalError::OperationIdCollision);
+                        }
+                    } else {
+                        operations.insert(id, record.clone());
+                        events.push(JournalEvent::Operation(record));
+                    }
+                }
+                journal_frame::Event::Acknowledgement(ack) => {
+                    let id = decode_operation_id(&ack.operation_id)?;
+
+                    if !operations.contains_key(&id) {
+                        return Err(JournalError::UnknownOperation);
+                    }
+
+                    if acknowledgements.insert(id) {
+                        events.push(JournalEvent::Acknowledgement(id));
+                    }
+                }
+            }
+        }
+
+        Ok(Self {
+            path,
+            file,
+            events,
+            operations,
+            acknowledgements,
+        })
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn event_count(&self) -> usize {
+        self.events.len()
+    }
+
+    pub fn operation_count(&self) -> usize {
+        self.operations.len()
+    }
+
+    pub fn pending_count(&self) -> usize {
+        self.operations
+            .keys()
+            .filter(|id| !self.acknowledgements.contains(*id))
+            .count()
+    }
+
+    pub fn events(&self) -> &[JournalEvent] {
+        &self.events
+    }
+
+    pub fn pending_operations(&self) -> Vec<&SyncRecord> {
+        self.operations
+            .iter()
+            .filter(|(id, _)| !self.acknowledgements.contains(*id))
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    pub fn append_operation(&mut self, record: SyncRecord) -> Result<(), JournalError> {
+        record.validate()?;
+
+        if let Some(existing) = self.operations.get(&record.operation_id) {
+            return if existing == &record {
+                Ok(())
+            } else {
+                Err(JournalError::OperationIdCollision)
+            };
+        }
+
+        let encoded = encode_operation(&record);
+        self.append_frame(JournalFrame {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            event: Some(journal_frame::Event::Operation(encoded)),
+        })?;
+
+        self.operations.insert(record.operation_id, record.clone());
+        self.events.push(JournalEvent::Operation(record));
+        Ok(())
+    }
+
+    pub fn acknowledge(&mut self, operation_id: OperationId) -> Result<(), JournalError> {
+        if !self.operations.contains_key(&operation_id) {
+            return Err(JournalError::UnknownOperation);
+        }
+
+        if self.acknowledgements.contains(&operation_id) {
+            return Err(JournalError::AlreadyAcknowledged);
+        }
+
+        self.append_frame(JournalFrame {
+            schema_version: JOURNAL_SCHEMA_VERSION,
+            event: Some(journal_frame::Event::Acknowledgement(
+                JournalAcknowledgement {
+                    operation_id: operation_id.to_vec(),
+                },
+            )),
+        })?;
+
+        self.acknowledgements.insert(operation_id);
+        self.events
+            .push(JournalEvent::Acknowledgement(operation_id));
+        Ok(())
+    }
+
+    fn append_frame(&mut self, frame: JournalFrame) -> Result<(), JournalError> {
+        let encoded = frame.encode_to_vec();
+
+        if encoded.is_empty() || encoded.len() > MAX_FRAME_BYTES {
+            return Err(JournalError::FrameTooLarge);
+        }
+
+        let length = u32::try_from(encoded.len()).map_err(|_| JournalError::FrameTooLarge)?;
+
+        self.file.write_all(&length.to_le_bytes())?;
+        self.file.write_all(&encoded)?;
+        self.file.sync_data()?;
+        Ok(())
+    }
+}
+
+fn encode_operation(record: &SyncRecord) -> JournalOperation {
+    JournalOperation {
+        operation_id: record.operation_id.to_vec(),
+        resource_id: record.resource_id.as_bytes().to_vec(),
+        origin: record.origin.to_vec(),
+        versions: record
+            .version
+            .entries()
+            .iter()
+            .map(|(node, counter)| JournalVersionEntry {
+                node_id: node.to_vec(),
+                counter: *counter,
+            })
+            .collect(),
+        kind: match record.kind {
+            SyncRecordKind::Update => 1,
+            SyncRecordKind::Tombstone => 2,
+        },
+        payload: record.payload.clone(),
+    }
+}
+
+fn decode_operation(encoded: JournalOperation) -> Result<SyncRecord, JournalError> {
+    let operation_id = decode_operation_id(&encoded.operation_id)?;
+    let resource_id =
+        ResourceId::new(encoded.resource_id).map_err(|_| JournalError::InvalidOperation)?;
+
+    let origin: [u8; 32] = encoded
+        .origin
+        .try_into()
+        .map_err(|_| JournalError::InvalidOperation)?;
+
+    let mut version = VersionVector::new();
+
+    for entry in encoded.versions {
+        let node: [u8; 32] = entry
+            .node_id
+            .try_into()
+            .map_err(|_| JournalError::InvalidOperation)?;
+
+        if entry.counter == 0 || version.get(&node) != 0 {
+            return Err(JournalError::InvalidOperation);
+        }
+
+        version
+            .set_counter(node, entry.counter)
+            .map_err(|_| JournalError::InvalidOperation)?;
+    }
+
+    let kind = match encoded.kind {
+        1 => SyncRecordKind::Update,
+        2 => SyncRecordKind::Tombstone,
+        _ => return Err(JournalError::InvalidOperation),
+    };
+
+    let record = SyncRecord {
+        operation_id,
+        resource_id,
+        origin,
+        version,
+        kind,
+        payload: encoded.payload,
+    };
+
+    record
+        .validate()
+        .map_err(|_| JournalError::InvalidOperation)?;
+
+    Ok(record)
+}
+
+fn decode_operation_id(bytes: &[u8]) -> Result<OperationId, JournalError> {
+    bytes.try_into().map_err(|_| JournalError::InvalidOperation)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{MAX_SYNC_PAYLOAD_BYTES, SyncRecordKind};
+
+    fn temp_path(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "byngonet-sync-journal-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn test_record() -> SyncRecord {
+        let node = [7u8; 32];
+        let mut version = VersionVector::new();
+        version.increment(node).unwrap();
+
+        SyncRecord {
+            operation_id: [9u8; 16],
+            resource_id: ResourceId::new(b"documents/example".to_vec()).unwrap(),
+            origin: node,
+            version,
+            kind: SyncRecordKind::Update,
+            payload: Some(b"journal payload".to_vec()),
+        }
+    }
+
+    #[test]
+    fn persists_and_recovers_operations() {
+        let path = temp_path("recover");
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            journal.append_operation(test_record()).unwrap();
+            assert_eq!(journal.pending_count(), 1);
+        }
+
+        let journal = SyncJournal::open(&path).unwrap();
+        assert_eq!(journal.operation_count(), 1);
+        assert_eq!(journal.pending_count(), 1);
+        assert_eq!(journal.pending_operations()[0], &test_record());
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn persists_acknowledgements() {
+        let path = temp_path("ack");
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            journal.append_operation(test_record()).unwrap();
+            journal.acknowledge([9u8; 16]).unwrap();
+            assert_eq!(journal.pending_count(), 0);
+        }
+
+        let journal = SyncJournal::open(&path).unwrap();
+        assert_eq!(journal.operation_count(), 1);
+        assert_eq!(journal.pending_count(), 0);
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn duplicate_append_is_idempotent() {
+        let path = temp_path("duplicate");
+        let mut journal = SyncJournal::open(&path).unwrap();
+
+        journal.append_operation(test_record()).unwrap();
+        journal.append_operation(test_record()).unwrap();
+
+        assert_eq!(journal.operation_count(), 1);
+        assert_eq!(journal.event_count(), 1);
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_acknowledgement_for_unknown_operation() {
+        let path = temp_path("unknown-ack");
+        let mut journal = SyncJournal::open(&path).unwrap();
+
+        assert_eq!(
+            journal.acknowledge([4u8; 16]),
+            Err(JournalError::UnknownOperation)
+        );
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_duplicate_acknowledgement() {
+        let path = temp_path("duplicate-ack");
+        let mut journal = SyncJournal::open(&path).unwrap();
+
+        journal.append_operation(test_record()).unwrap();
+        journal.acknowledge([9u8; 16]).unwrap();
+
+        assert_eq!(
+            journal.acknowledge([9u8; 16]),
+            Err(JournalError::AlreadyAcknowledged)
+        );
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_truncated_journal_tail() {
+        let path = temp_path("truncated");
+        {
+            let mut file = File::create(&path).unwrap();
+            file.write_all(&[10, 0, 0, 0, 1, 2]).unwrap();
+            file.sync_all().unwrap();
+        }
+
+        assert!(matches!(
+            SyncJournal::open(&path),
+            Err(JournalError::InvalidFrame)
+        ));
+
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_payload() {
+        let path = temp_path("oversized");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        let mut record = test_record();
+        record.payload = Some(vec![0; MAX_SYNC_PAYLOAD_BYTES + 1]);
+
+        assert_eq!(
+            journal.append_operation(record),
+            Err(JournalError::InvalidOperation)
+        );
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+}
