@@ -165,6 +165,7 @@ pub enum SyncError {
     OperationLimit,
 }
 
+#[derive(Clone)]
 pub struct SyncEngine {
     versions: BTreeMap<ResourceId, Vec<SyncRecord>>,
     operations: BTreeMap<OperationId, SyncRecord>,

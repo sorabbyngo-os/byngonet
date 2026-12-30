@@ -285,6 +285,11 @@ impl SyncJournal {
         self.deliveries.get(id)
     }
 
+    /// Retrieves a durable operation by its stable operation ID.
+    pub fn operation(&self, id: &OperationId) -> Option<&SyncRecord> {
+        self.operations.get(id)
+    }
+
     pub fn transition_delivery(
         &mut self,
         id: OperationId,

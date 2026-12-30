@@ -1,0 +1,208 @@
+//! Bounded, journal-backed synchronization operation exchange.
+
+use crate::sync::{OperationId, SyncApplyOutcome, SyncEngine, SyncError, SyncRecord};
+use crate::sync_journal::{JournalError, SyncJournal};
+use crate::sync_reconcile::MAX_RECONCILIATION_OPERATIONS;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ExchangeError {
+    BatchTooLarge,
+    UnknownOperation(OperationId),
+    Journal(JournalError),
+    Sync(SyncError),
+}
+
+impl From<JournalError> for ExchangeError {
+    fn from(error: JournalError) -> Self {
+        Self::Journal(error)
+    }
+}
+
+impl From<SyncError> for ExchangeError {
+    fn from(error: SyncError) -> Self {
+        Self::Sync(error)
+    }
+}
+
+/// Retrieves the exact durable operations requested by a reconciliation plan.
+pub fn export_requested(
+    journal: &SyncJournal,
+    requested: &[OperationId],
+) -> Result<Vec<SyncRecord>, ExchangeError> {
+    if requested.len() > MAX_RECONCILIATION_OPERATIONS {
+        return Err(ExchangeError::BatchTooLarge);
+    }
+
+    let mut records = Vec::with_capacity(requested.len());
+
+    for id in requested {
+        let record = journal
+            .operation(id)
+            .ok_or(ExchangeError::UnknownOperation(*id))?;
+        records.push(record.clone());
+    }
+
+    Ok(records)
+}
+
+/// Validates, durably appends, and applies received operations.
+///
+/// Each operation is applied to a cloned engine first. The journal append
+/// must succeed before the updated engine state becomes visible.
+pub fn receive_operations(
+    journal: &mut SyncJournal,
+    engine: &mut SyncEngine,
+    incoming: Vec<SyncRecord>,
+) -> Result<Vec<SyncApplyOutcome>, ExchangeError> {
+    if incoming.len() > MAX_RECONCILIATION_OPERATIONS {
+        return Err(ExchangeError::BatchTooLarge);
+    }
+
+    let mut outcomes = Vec::with_capacity(incoming.len());
+
+    for record in incoming {
+        let mut candidate = engine.clone();
+        let outcome = candidate.apply(record.clone())?;
+
+        journal.append_operation(record)?;
+        *engine = candidate;
+        outcomes.push(outcome);
+    }
+
+    Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sync::{ResourceId, SyncRecordKind, VersionVector};
+    use std::path::PathBuf;
+
+    fn temp_path(name: &str) -> PathBuf {
+        let mut path = std::env::temp_dir();
+        path.push(format!(
+            "byngonet-sync-exchange-{}-{}",
+            std::process::id(),
+            name
+        ));
+        let _ = std::fs::remove_file(&path);
+        path
+    }
+
+    fn record(id: u8, node_value: u8, resource: &[u8]) -> SyncRecord {
+        let node = [node_value; 32];
+        let mut version = VersionVector::new();
+        version.increment(node).unwrap();
+
+        SyncRecord {
+            operation_id: [id; 16],
+            resource_id: ResourceId::new(resource.to_vec()).unwrap(),
+            origin: node,
+            version,
+            kind: SyncRecordKind::Update,
+            payload: Some(vec![id]),
+        }
+    }
+
+    #[test]
+    fn exports_requested_durable_operations() {
+        let path = temp_path("export");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        let first = record(1, 1, b"alpha");
+        let second = record(2, 2, b"beta");
+        journal.append_operation(first.clone()).unwrap();
+        journal.append_operation(second.clone()).unwrap();
+
+        let exported = export_requested(&journal, &[second.operation_id]).unwrap();
+
+        assert_eq!(exported, vec![second]);
+        assert_ne!(exported, vec![first]);
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn received_operations_are_durable_and_applied() {
+        let path = temp_path("receive");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        let mut engine = SyncEngine::new();
+        let incoming = record(3, 3, b"remote");
+
+        let outcomes =
+            receive_operations(&mut journal, &mut engine, vec![incoming.clone()]).unwrap();
+
+        assert_eq!(outcomes, vec![SyncApplyOutcome::Applied]);
+        assert_eq!(engine.tracked_operations(), 1);
+        assert_eq!(journal.operation(&incoming.operation_id), Some(&incoming));
+
+        drop(journal);
+        let reopened = SyncJournal::open(&path).unwrap();
+        let recovered = reopened.recover_engine().unwrap();
+        assert_eq!(recovered.tracked_operations(), 1);
+
+        drop(reopened);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn repeated_received_operation_is_idempotent() {
+        let path = temp_path("duplicate");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        let mut engine = SyncEngine::new();
+        let incoming = record(4, 4, b"remote");
+
+        receive_operations(&mut journal, &mut engine, vec![incoming.clone()]).unwrap();
+
+        let outcomes = receive_operations(&mut journal, &mut engine, vec![incoming]).unwrap();
+
+        assert_eq!(outcomes, vec![SyncApplyOutcome::Duplicate]);
+        assert_eq!(journal.operation_count(), 1);
+        assert_eq!(engine.tracked_operations(), 1);
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_operation_id_collision_without_mutating_state() {
+        let path = temp_path("collision");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        let mut engine = SyncEngine::new();
+        let original = record(5, 5, b"original");
+        receive_operations(&mut journal, &mut engine, vec![original.clone()]).unwrap();
+
+        let collision = record(5, 6, b"different");
+        let result = receive_operations(&mut journal, &mut engine, vec![collision]);
+
+        assert_eq!(
+            result,
+            Err(ExchangeError::Sync(SyncError::OperationIdCollision))
+        );
+        assert_eq!(engine.tracked_operations(), 1);
+        assert_eq!(journal.operation_count(), 1);
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rejects_oversized_exchange_batch() {
+        let path = temp_path("limit");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        let mut engine = SyncEngine::new();
+
+        let result = receive_operations(
+            &mut journal,
+            &mut engine,
+            vec![record(6, 6, b"remote"); MAX_RECONCILIATION_OPERATIONS + 1],
+        );
+
+        assert_eq!(result, Err(ExchangeError::BatchTooLarge));
+        assert_eq!(journal.operation_count(), 0);
+        assert_eq!(engine.tracked_operations(), 0);
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+}
