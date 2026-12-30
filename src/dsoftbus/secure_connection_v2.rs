@@ -2162,6 +2162,7 @@ mod tests {
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.connection_state(retained_id), None);
         assert_eq!(manager.security_session_state(retained_id), None);
+        assert!(manager.cleanup_failures().is_empty());
     }
 
     #[test]
@@ -2353,6 +2354,7 @@ mod tests {
                 },
             )]
         );
+        assert_eq!(manager.cleanup_failures(), failures);
 
         assert_eq!(first_control.close_calls.get(), 1);
         assert_eq!(second_control.close_calls.get(), 1);
@@ -2363,13 +2365,46 @@ mod tests {
         );
         assert_eq!(manager.connection_state(second_id), None);
 
+        first_control.close_failures.set(1);
+
+        let retry_error = manager
+            .retry_quarantined_close(first_id)
+            .expect_err("a failed retry must preserve quarantine and diagnostics");
+
+        assert!(matches!(
+            retry_error,
+            SecureConnectionManagerError::Coordinator(
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id,
+                    error: TransportError::IoFailure,
+                }
+            ) if connection_id == first_id
+        ));
+        assert_eq!(first_control.close_calls.get(), 2);
+        assert_eq!(manager.connection_count(), 1);
+        assert_eq!(
+            manager.connection_state(first_id),
+            Some(ManagedConnectionStateV2::Quarantined)
+        );
+        assert_eq!(
+            manager.cleanup_failures(),
+            vec![(
+                first_id,
+                CoordinatorError::ConnectionCloseFailed {
+                    connection_id: first_id,
+                    error: TransportError::IoFailure,
+                }
+            )]
+        );
+
         manager
             .retry_quarantined_close(first_id)
-            .expect("failed shutdown close should be retryable");
+            .expect("a later successful retry should clear the failure");
 
-        assert_eq!(first_control.close_calls.get(), 2);
+        assert_eq!(first_control.close_calls.get(), 3);
         assert_eq!(manager.connection_count(), 0);
         assert_eq!(manager.connection_state(first_id), None);
+        assert!(manager.cleanup_failures().is_empty());
     }
 
     #[test]
