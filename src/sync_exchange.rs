@@ -5,7 +5,10 @@ use crate::network_runtime::NetworkRuntime;
 use crate::sync::{OperationId, SyncApplyOutcome, SyncEngine, SyncError, SyncRecord};
 use crate::sync_journal::{JournalError, SyncJournal};
 use crate::sync_reconcile::MAX_RECONCILIATION_OPERATIONS;
-use crate::sync_wire::{SyncChannelError, SyncWireBatch, receive_sync_batch, send_sync_batch};
+use crate::sync_wire::{
+    SyncAckBatch, SyncAckOutcome, SyncAcknowledgement, SyncChannelError, SyncWireBatch,
+    receive_sync_acknowledgements, receive_sync_batch, send_sync_acknowledgements, send_sync_batch,
+};
 use std::time::Instant;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -80,6 +83,12 @@ pub fn receive_operations(
 pub enum SyncExchangeChannelError {
     Exchange(ExchangeError),
     Channel(SyncChannelError),
+}
+
+impl From<JournalError> for SyncExchangeChannelError {
+    fn from(error: JournalError) -> Self {
+        Self::Exchange(ExchangeError::Journal(error))
+    }
 }
 
 impl From<ExchangeError> for SyncExchangeChannelError {
@@ -253,4 +262,149 @@ mod tests {
         drop(journal);
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn rejected_delivery_is_terminal_and_remains_unacknowledged() {
+        use crate::sync_delivery::DeliveryState;
+
+        let path = temp_path("rejected");
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            let operation = record(8, 8, b"rejected");
+            let id = operation.operation_id;
+            journal.append_operation(operation).unwrap();
+            journal
+                .transition_delivery(id, DeliveryState::Queued)
+                .unwrap();
+            journal.record_transmission(id).unwrap();
+            journal
+                .transition_delivery(id, DeliveryState::Received)
+                .unwrap();
+            journal
+                .transition_delivery(id, DeliveryState::Rejected)
+                .unwrap();
+            assert_eq!(journal.pending_count(), 1);
+            assert_eq!(
+                journal.schedule_retry(id, Default::default(), 100),
+                Err(JournalError::Delivery(
+                    crate::sync_delivery::DeliveryError::RetryNotAllowed
+                ))
+            );
+        }
+        let journal = SyncJournal::open(&path).unwrap();
+        assert_eq!(
+            journal.delivery(&[8; 16]).unwrap().state,
+            DeliveryState::Rejected
+        );
+        assert_eq!(journal.pending_count(), 1);
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+}
+
+/// Receives operations, durably applies them, then acknowledges acceptance.
+pub fn receive_sync_operations_and_acknowledge(
+    runtime: &mut NetworkRuntime<'_>,
+    connection_id: ConnectionId,
+    journal: &mut SyncJournal,
+    engine: &mut SyncEngine,
+    deadline: Instant,
+) -> Result<Vec<SyncApplyOutcome>, SyncExchangeChannelError> {
+    let batch = receive_sync_batch(runtime, connection_id, deadline)?;
+    let operation_ids: Vec<_> = batch
+        .records
+        .iter()
+        .map(|record| record.operation_id)
+        .collect();
+
+    let outcomes = receive_operations(journal, engine, batch.records)?;
+
+    let acknowledgements = operation_ids
+        .into_iter()
+        .map(|operation_id| SyncAcknowledgement {
+            operation_id,
+            outcome: SyncAckOutcome::Accepted,
+        })
+        .collect();
+
+    send_sync_acknowledgements(
+        runtime,
+        connection_id,
+        &SyncAckBatch { acknowledgements },
+        deadline,
+    )?;
+
+    Ok(outcomes)
+}
+
+/// Applies ACKs only to operations explicitly included in the transmitted set.
+pub fn receive_sync_acknowledgements_for(
+    runtime: &mut NetworkRuntime<'_>,
+    connection_id: ConnectionId,
+    journal: &mut SyncJournal,
+    transmitted: &[OperationId],
+    deadline: Instant,
+) -> Result<(), SyncExchangeChannelError> {
+    use crate::sync_delivery::DeliveryState;
+
+    let batch = receive_sync_acknowledgements(runtime, connection_id, deadline)?;
+    let expected: std::collections::BTreeSet<_> = transmitted.iter().copied().collect();
+
+    for ack in &batch.acknowledgements {
+        if !expected.contains(&ack.operation_id)
+            || journal.delivery(&ack.operation_id).map(|d| d.state)
+                != Some(DeliveryState::Transmitted)
+        {
+            return Err(ExchangeError::UnknownOperation(ack.operation_id).into());
+        }
+    }
+
+    for ack in batch.acknowledgements {
+        journal.transition_delivery(ack.operation_id, DeliveryState::Received)?;
+        match ack.outcome {
+            SyncAckOutcome::Accepted => {
+                journal.transition_delivery(ack.operation_id, DeliveryState::Accepted)?;
+                journal.transition_delivery(ack.operation_id, DeliveryState::Completed)?;
+                journal.acknowledge(ack.operation_id)?;
+            }
+            SyncAckOutcome::Rejected => {
+                journal.transition_delivery(ack.operation_id, DeliveryState::Rejected)?;
+            }
+        }
+    }
+
+    Ok(())
+}
+
+#[derive(Debug)]
+pub enum SyncInventoryExchangeError {
+    Channel(crate::sync_inventory_wire::InventoryChannelError),
+    Reconciliation(crate::sync_reconcile::ReconciliationError),
+}
+
+impl std::fmt::Display for SyncInventoryExchangeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "sync inventory exchange failed: {self:?}")
+    }
+}
+
+impl std::error::Error for SyncInventoryExchangeError {}
+
+pub fn exchange_sync_inventory(
+    runtime: &mut NetworkRuntime<'_>,
+    connection_id: ConnectionId,
+    engine: &SyncEngine,
+    deadline: Instant,
+) -> Result<crate::sync_reconcile::ReconciliationPlan, SyncInventoryExchangeError> {
+    let local = crate::sync_reconcile::PeerSyncSummary::from_engine(engine)
+        .map_err(SyncInventoryExchangeError::Reconciliation)?;
+
+    crate::sync_inventory_wire::send_sync_inventory(runtime, connection_id, &local, deadline)
+        .map_err(SyncInventoryExchangeError::Channel)?;
+
+    let remote =
+        crate::sync_inventory_wire::receive_sync_inventory(runtime, connection_id, deadline)
+            .map_err(SyncInventoryExchangeError::Channel)?;
+
+    crate::sync_reconcile::PeerSyncSummary::reconcile(&local, &remote)
+        .map_err(SyncInventoryExchangeError::Reconciliation)
 }

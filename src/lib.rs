@@ -25,6 +25,7 @@ pub mod bootstrap;
 
 pub mod sync;
 pub mod sync_conflict;
+pub mod sync_coordinator;
 pub mod sync_delivery;
 pub mod sync_exchange;
 pub mod sync_journal;
@@ -34,3 +35,5 @@ pub mod sync_wire;
 pub mod transfer;
 
 pub mod transfer_storage;
+
+pub mod sync_inventory_wire;

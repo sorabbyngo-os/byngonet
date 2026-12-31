@@ -285,6 +285,10 @@ impl SyncJournal {
         self.deliveries.get(id)
     }
 
+    pub fn delivery_records(&self) -> Vec<&DeliveryRecord> {
+        self.deliveries.values().collect()
+    }
+
     /// Retrieves a durable operation by its stable operation ID.
     pub fn operation(&self, id: &OperationId) -> Option<&SyncRecord> {
         self.operations.get(id)

@@ -3,7 +3,7 @@
 //! Application records are separate from handshake and key-confirmation
 //! messages. They use record type 0x06 and the same 512-byte transport limit.
 
-use crate::node_id_v2::{NodeIdV2, NODE_ID_V2_BINARY_LENGTH};
+use crate::node_id_v2::{NODE_ID_V2_BINARY_LENGTH, NodeIdV2};
 use crate::session_v2::ApplicationMessageV2;
 use crate::wire_v2::BYNGONET_PROTOCOL_VERSION_V2;
 
@@ -66,9 +66,7 @@ pub fn encode_application_message_v2(
     let ciphertext_length_u16 = u16::try_from(ciphertext_length)
         .map_err(|_| ApplicationWireCodecError::InvalidCiphertextLength)?;
 
-    let mut output = Vec::with_capacity(
-        APPLICATION_RECORD_HEADER_LENGTH_V2 + ciphertext_length,
-    );
+    let mut output = Vec::with_capacity(APPLICATION_RECORD_HEADER_LENGTH_V2 + ciphertext_length);
 
     output.extend_from_slice(&message.version.to_be_bytes());
     output.push(APPLICATION_RECORD_TYPE_V2);
@@ -142,8 +140,8 @@ pub fn decode_application_message_v2(
         .try_into()
         .map_err(|_| ApplicationWireCodecError::Truncated)?;
 
-    let sender_node_id = NodeIdV2::from_bytes(sender_bytes)
-        .map_err(|_| ApplicationWireCodecError::InvalidField)?;
+    let sender_node_id =
+        NodeIdV2::from_bytes(sender_bytes).map_err(|_| ApplicationWireCodecError::InvalidField)?;
 
     let recipient_node_id = NodeIdV2::from_bytes(recipient_bytes)
         .map_err(|_| ApplicationWireCodecError::InvalidField)?;
@@ -194,10 +192,8 @@ mod tests {
 
     #[test]
     fn maximum_record_fits_transport_limit() {
-        let encoded = encode_application_message_v2(
-            &message(MAX_APPLICATION_CIPHERTEXT_V2_SIZE),
-        )
-        .unwrap();
+        let encoded =
+            encode_application_message_v2(&message(MAX_APPLICATION_CIPHERTEXT_V2_SIZE)).unwrap();
 
         assert_eq!(encoded.len(), MAX_APPLICATION_RECORD_V2_SIZE);
         assert_eq!(MAX_APPLICATION_PLAINTEXT_V2_SIZE, 385);
@@ -214,9 +210,7 @@ mod tests {
     #[test]
     fn rejects_ciphertext_larger_than_record_limit() {
         assert_eq!(
-            encode_application_message_v2(
-                &message(MAX_APPLICATION_CIPHERTEXT_V2_SIZE + 1)
-            ),
+            encode_application_message_v2(&message(MAX_APPLICATION_CIPHERTEXT_V2_SIZE + 1)),
             Err(ApplicationWireCodecError::InvalidCiphertextLength)
         );
     }
@@ -312,9 +306,8 @@ mod tests {
     #[test]
     fn rejects_wire_ciphertext_larger_than_record_limit() {
         let mut encoded = encode_application_message_v2(&message(16)).unwrap();
-        encoded[109..111].copy_from_slice(
-            &((MAX_APPLICATION_CIPHERTEXT_V2_SIZE + 1) as u16).to_be_bytes()
-        );
+        encoded[109..111]
+            .copy_from_slice(&((MAX_APPLICATION_CIPHERTEXT_V2_SIZE + 1) as u16).to_be_bytes());
 
         assert_eq!(
             decode_application_message_v2(&encoded),
