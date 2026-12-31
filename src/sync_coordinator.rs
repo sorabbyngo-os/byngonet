@@ -374,6 +374,28 @@ pub fn synchronize_peer(
 
     journal.expire_deliveries(coordinator.retry_policy, now_ms)?;
 
+    // A matching authenticated inventory proves durable receipt when an ACK
+    // was lost after the peer applied the operation.
+    for id in &plan.operations_already_present {
+        if let Some(record) = journal.peer_delivery(peer, id) {
+            match record.state {
+                DeliveryState::Queued | DeliveryState::Transmitted => {
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Received)?;
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Accepted)?;
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
+                }
+                DeliveryState::Received => {
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Accepted)?;
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
+                }
+                DeliveryState::Accepted => {
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
     for id in &plan.operations_to_send {
         journal.ensure_peer_delivery(peer, *id, now_ms)?;
         if journal

@@ -42,6 +42,8 @@ pub struct ReconciliationPlan {
     pub operations_to_send: Vec<OperationId>,
     /// Peer operations absent from the local inventory.
     pub operations_to_request: Vec<OperationId>,
+    /// Identical operations already present in both inventories.
+    pub operations_already_present: Vec<OperationId>,
 }
 
 fn digest_record(record: &SyncRecord) -> [u8; 32] {
@@ -148,6 +150,7 @@ impl PeerSyncSummary {
         Ok(ReconciliationPlan {
             operations_to_send: local_ids.difference(&remote_ids).copied().collect(),
             operations_to_request: remote_ids.difference(&local_ids).copied().collect(),
+            operations_already_present: local_ids.intersection(&remote_ids).copied().collect(),
         })
     }
 }
@@ -192,6 +195,7 @@ mod tests {
 
         assert_eq!(plan.operations_to_send, vec![[1; 16]]);
         assert_eq!(plan.operations_to_request, vec![[3; 16]]);
+        assert_eq!(plan.operations_already_present, vec![[2; 16]]);
     }
 
     #[test]
@@ -203,6 +207,7 @@ mod tests {
 
         assert!(plan.operations_to_send.is_empty());
         assert!(plan.operations_to_request.is_empty());
+        assert_eq!(plan.operations_already_present, vec![[1; 16]]);
     }
 
     #[test]

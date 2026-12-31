@@ -37,6 +37,7 @@ impl DeliveryState {
             (Created, Queued)
                 | (Created, Cancelled)
                 | (Queued, Transmitted)
+                | (Queued, Received)
                 | (Queued, Expired)
                 | (Queued, Cancelled)
                 | (Transmitted, Queued)
@@ -263,6 +264,18 @@ mod tests {
             record.transition(DeliveryState::Queued),
             Err(DeliveryError::InvalidTransition)
         );
+    }
+
+    #[test]
+    fn queued_retry_can_recover_confirmed_peer_receipt() {
+        let mut record = DeliveryRecord::new([3; 16], 100);
+        record.transition(DeliveryState::Queued).unwrap();
+        record.record_transmission().unwrap();
+        record.transition(DeliveryState::Queued).unwrap();
+        record.transition(DeliveryState::Received).unwrap();
+        record.transition(DeliveryState::Accepted).unwrap();
+        record.transition(DeliveryState::Completed).unwrap();
+        assert_eq!(record.state, DeliveryState::Completed);
     }
 
     #[test]
