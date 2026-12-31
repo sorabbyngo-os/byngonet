@@ -479,6 +479,14 @@ impl<'a> SecuritySessionV2<'a> {
         }
     }
 
+    /// Return the authenticated peer identity of an active session.
+    pub fn peer_node_id(&self) -> Option<crate::node_id_v2::NodeIdV2> {
+        match &self.state {
+            ProtocolStateV2::Active(application) => Some(application.peer_node_id()),
+            _ => None,
+        }
+    }
+
     /// Close this session and destroy active application key material.
     pub fn close(&mut self) {
         if let ProtocolStateV2::Active(application) = &mut self.state {

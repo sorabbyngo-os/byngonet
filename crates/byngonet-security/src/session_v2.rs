@@ -891,6 +891,10 @@ pub(crate) struct ApplicationSessionV2 {
 }
 
 impl ApplicationSessionV2 {
+    pub const fn peer_node_id(&self) -> NodeIdV2 {
+        self.peer_node_id
+    }
+
     /// The only constructor consumes mutually confirmed key material.
     fn from_confirmed(confirmation: KeyConfirmationStateV2) -> Result<Self, SessionErrorV2> {
         if confirmation.phase != ConfirmationPhaseV2::Confirmed {

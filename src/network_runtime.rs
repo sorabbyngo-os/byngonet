@@ -278,6 +278,11 @@ impl<'a> NetworkRuntime<'a> {
             .map_err(NetworkRuntimeError::Manager)
     }
 
+    /// Return the authenticated peer identity of an active connection.
+    pub fn peer_node_id(&self, connection_id: ConnectionId) -> Option<NodeIdV2> {
+        self.manager.peer_node_id(connection_id)
+    }
+
     /// Inspect the managed lifecycle state of a connection.
     pub fn connection_state(
         &self,

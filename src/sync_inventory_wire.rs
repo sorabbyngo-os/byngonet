@@ -12,7 +12,7 @@ use crate::sync_reconcile::{
 
 pub const SYNC_INVENTORY_MESSAGE_TYPE: u16 = 0x4255;
 pub const MAX_SYNC_INVENTORY_BYTES: usize = 1024 * 1024;
-const WIRE_VERSION: u32 = 1;
+const WIRE_VERSION: u32 = 2;
 
 #[derive(Clone, PartialEq, Message)]
 struct InventoryFrame {
@@ -32,6 +32,8 @@ struct WireOperation {
     origin: Vec<u8>,
     #[prost(message, repeated, tag = "4")]
     versions: Vec<WireVersion>,
+    #[prost(bytes = "vec", tag = "5")]
+    record_digest: Vec<u8>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -73,6 +75,7 @@ impl PeerSyncSummary {
                 operation_id: operation.operation_id.to_vec(),
                 resource_id: operation.resource_id.as_bytes().to_vec(),
                 origin: operation.origin.to_vec(),
+                record_digest: operation.record_digest.to_vec(),
                 versions: operation
                     .version
                     .entries()
@@ -149,11 +152,17 @@ impl PeerSyncSummary {
                     .map_err(|_| InventoryWireError::InvalidOperation)?;
             }
 
+            let record_digest: [u8; 32] = wire
+                .record_digest
+                .try_into()
+                .map_err(|_| InventoryWireError::InvalidOperation)?;
+
             operations.push(OperationSummary {
                 operation_id,
                 resource_id,
                 origin,
                 version,
+                record_digest,
             });
         }
 

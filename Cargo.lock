@@ -280,6 +280,7 @@ dependencies = [
  "prost",
  "rustix",
  "rustls",
+ "sha2",
  "zeroize",
 ]
 

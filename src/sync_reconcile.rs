@@ -5,8 +5,10 @@
 
 use std::collections::BTreeSet;
 
+use sha2::{Digest, Sha256};
+
 use crate::sync::{
-    MAX_RESOURCE_ID_BYTES, NodeId, OperationId, ResourceId, SyncEngine, VersionVector,
+    MAX_RESOURCE_ID_BYTES, NodeId, OperationId, ResourceId, SyncEngine, SyncRecord, VersionVector,
 };
 
 pub const MAX_RECONCILIATION_OPERATIONS: usize = 4096;
@@ -17,6 +19,7 @@ pub struct OperationSummary {
     pub resource_id: ResourceId,
     pub origin: NodeId,
     pub version: VersionVector,
+    pub record_digest: [u8; 32],
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,6 +33,7 @@ pub enum ReconciliationError {
     InvalidResourceId,
     InvalidVersion,
     DuplicateOperationId,
+    OperationIdCollision,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -38,6 +42,32 @@ pub struct ReconciliationPlan {
     pub operations_to_send: Vec<OperationId>,
     /// Peer operations absent from the local inventory.
     pub operations_to_request: Vec<OperationId>,
+}
+
+fn digest_record(record: &SyncRecord) -> [u8; 32] {
+    let mut hash = Sha256::new();
+    hash.update(b"byngonet-sync-record-v1");
+    hash.update(record.operation_id);
+    hash.update((record.resource_id.as_bytes().len() as u64).to_be_bytes());
+    hash.update(record.resource_id.as_bytes());
+    hash.update(record.origin);
+    for (node, counter) in record.version.entries() {
+        hash.update(node);
+        hash.update(counter.to_be_bytes());
+    }
+    hash.update([match record.kind {
+        crate::sync::SyncRecordKind::Update => 1,
+        crate::sync::SyncRecordKind::Tombstone => 2,
+    }]);
+    match &record.payload {
+        Some(payload) => {
+            hash.update([1]);
+            hash.update((payload.len() as u64).to_be_bytes());
+            hash.update(payload);
+        }
+        None => hash.update([0]),
+    }
+    hash.finalize().into()
 }
 
 impl PeerSyncSummary {
@@ -53,6 +83,7 @@ impl PeerSyncSummary {
                 resource_id: record.resource_id.clone(),
                 origin: record.origin,
                 version: record.version.clone(),
+                record_digest: digest_record(record),
             })
             .collect();
 
@@ -92,17 +123,27 @@ impl PeerSyncSummary {
         local.validate()?;
         remote.validate()?;
 
-        let local_ids: BTreeSet<_> = local
+        let local_map: std::collections::BTreeMap<_, _> = local
             .operations
             .iter()
-            .map(|operation| operation.operation_id)
+            .map(|operation| (operation.operation_id, operation))
+            .collect();
+        let remote_map: std::collections::BTreeMap<_, _> = remote
+            .operations
+            .iter()
+            .map(|operation| (operation.operation_id, operation))
             .collect();
 
-        let remote_ids: BTreeSet<_> = remote
-            .operations
-            .iter()
-            .map(|operation| operation.operation_id)
-            .collect();
+        for (id, local_operation) in &local_map {
+            if let Some(remote_operation) = remote_map.get(id) {
+                if *local_operation != *remote_operation {
+                    return Err(ReconciliationError::OperationIdCollision);
+                }
+            }
+        }
+
+        let local_ids: BTreeSet<_> = local_map.keys().copied().collect();
+        let remote_ids: BTreeSet<_> = remote_map.keys().copied().collect();
 
         Ok(ReconciliationPlan {
             operations_to_send: local_ids.difference(&remote_ids).copied().collect(),
@@ -198,6 +239,7 @@ mod tests {
                         version.increment([1; 32]).unwrap();
                         version
                     },
+                    record_digest: [0; 32],
                 };
                 MAX_RECONCILIATION_OPERATIONS + 1
             ],
@@ -206,6 +248,32 @@ mod tests {
         assert_eq!(
             summary.validate(),
             Err(ReconciliationError::SummaryTooLarge)
+        );
+    }
+
+    #[test]
+    fn rejects_same_operation_id_with_different_record_content() {
+        let base = PeerSyncSummary::from_engine(&engine(vec![record(1, 1, b"alpha")])).unwrap();
+
+        let mut changed_payload = record(1, 1, b"alpha");
+        changed_payload.payload = Some(b"different".to_vec());
+
+        let payload_summary = PeerSyncSummary::from_engine(&engine(vec![changed_payload])).unwrap();
+
+        assert_eq!(
+            PeerSyncSummary::reconcile(&base, &payload_summary),
+            Err(ReconciliationError::OperationIdCollision)
+        );
+
+        let mut changed_kind = record(1, 1, b"alpha");
+        changed_kind.kind = SyncRecordKind::Tombstone;
+        changed_kind.payload = None;
+
+        let kind_summary = PeerSyncSummary::from_engine(&engine(vec![changed_kind])).unwrap();
+
+        assert_eq!(
+            PeerSyncSummary::reconcile(&base, &kind_summary),
+            Err(ReconciliationError::OperationIdCollision)
         );
     }
 }

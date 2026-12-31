@@ -14,6 +14,7 @@ path = "src/lib.rs"
 rustls = { version = "0.23.49", default-features = false, features = ["aws_lc_rs", "std"] }
 byngonet-security = { path = "crates/byngonet-security" }
 prost = "0.14"
+sha2 = "0.10"
 
 [dependencies.getrandom]
 version = "0.3"

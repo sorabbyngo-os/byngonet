@@ -149,6 +149,7 @@ impl RetryPolicy {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DeliveryRecord {
+    pub peer_node_id: Option<[u8; 32]>,
     pub operation_id: OperationId,
     pub state: DeliveryState,
     pub created_at_ms: u64,
@@ -159,6 +160,7 @@ pub struct DeliveryRecord {
 impl DeliveryRecord {
     pub fn new(operation_id: OperationId, created_at_ms: u64) -> Self {
         Self {
+            peer_node_id: None,
             operation_id,
             state: DeliveryState::Created,
             created_at_ms,

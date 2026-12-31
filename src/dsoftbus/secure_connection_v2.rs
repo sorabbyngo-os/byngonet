@@ -595,6 +595,15 @@ impl<'a> SecureConnectionManager<'a> {
         }
     }
 
+    /// Return the authenticated peer identity of an active connection.
+    pub fn peer_node_id(&self, connection_id: ConnectionId) -> Option<NodeIdV2> {
+        let managed = self.connections.get(&connection_id)?;
+        if managed.quarantined || managed.session.state() != SecuritySessionStateV2::Active {
+            return None;
+        }
+        managed.session.peer_node_id()
+    }
+
     /// Return the public lifecycle state of a managed connection.
     pub fn connection_state(
         &self,

@@ -14,6 +14,7 @@ use std::time::Instant;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExchangeError {
     BatchTooLarge,
+    InvalidAcknowledgementSet,
     UnknownOperation(OperationId),
     Journal(JournalError),
     Sync(SyncError),
@@ -71,7 +72,7 @@ pub fn receive_operations(
         let mut candidate = engine.clone();
         let outcome = candidate.apply(record.clone())?;
 
-        journal.append_operation(record)?;
+        journal.append_received_operation(record)?;
         *engine = candidate;
         outcomes.push(outcome);
     }
@@ -341,6 +342,7 @@ pub fn receive_sync_acknowledgements_for(
     runtime: &mut NetworkRuntime<'_>,
     connection_id: ConnectionId,
     journal: &mut SyncJournal,
+    peer: [u8; 32],
     transmitted: &[OperationId],
     deadline: Instant,
 ) -> Result<(), SyncExchangeChannelError> {
@@ -349,25 +351,50 @@ pub fn receive_sync_acknowledgements_for(
     let batch = receive_sync_acknowledgements(runtime, connection_id, deadline)?;
     let expected: std::collections::BTreeSet<_> = transmitted.iter().copied().collect();
 
+    let received: std::collections::BTreeSet<_> = batch
+        .acknowledgements
+        .iter()
+        .map(|ack| ack.operation_id)
+        .collect();
+
+    if received != expected
+        || received.len() != batch.acknowledgements.len()
+        || expected.len() != transmitted.len()
+    {
+        return Err(ExchangeError::InvalidAcknowledgementSet.into());
+    }
+
     for ack in &batch.acknowledgements {
-        if !expected.contains(&ack.operation_id)
-            || journal.delivery(&ack.operation_id).map(|d| d.state)
-                != Some(DeliveryState::Transmitted)
+        if journal
+            .peer_delivery(peer, &ack.operation_id)
+            .map(|d| d.state)
+            != Some(DeliveryState::Transmitted)
         {
             return Err(ExchangeError::UnknownOperation(ack.operation_id).into());
         }
     }
 
     for ack in batch.acknowledgements {
-        journal.transition_delivery(ack.operation_id, DeliveryState::Received)?;
+        journal.transition_peer_delivery(peer, ack.operation_id, DeliveryState::Received)?;
         match ack.outcome {
             SyncAckOutcome::Accepted => {
-                journal.transition_delivery(ack.operation_id, DeliveryState::Accepted)?;
-                journal.transition_delivery(ack.operation_id, DeliveryState::Completed)?;
-                journal.acknowledge(ack.operation_id)?;
+                journal.transition_peer_delivery(
+                    peer,
+                    ack.operation_id,
+                    DeliveryState::Accepted,
+                )?;
+                journal.transition_peer_delivery(
+                    peer,
+                    ack.operation_id,
+                    DeliveryState::Completed,
+                )?;
             }
             SyncAckOutcome::Rejected => {
-                journal.transition_delivery(ack.operation_id, DeliveryState::Rejected)?;
+                journal.transition_peer_delivery(
+                    peer,
+                    ack.operation_id,
+                    DeliveryState::Rejected,
+                )?;
             }
         }
     }

@@ -59,6 +59,8 @@ struct JournalOperation {
     payload: Option<Vec<u8>>,
     #[prost(uint64, tag = "7")]
     created_at_ms: u64,
+    #[prost(bool, tag = "8")]
+    received: bool,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -87,6 +89,8 @@ struct JournalDelivery {
     attempts: u32,
     #[prost(uint64, optional, tag = "5")]
     next_attempt_at_ms: Option<u64>,
+    #[prost(bytes = "vec", optional, tag = "6")]
+    peer_node_id: Option<Vec<u8>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -128,7 +132,7 @@ pub struct SyncJournal {
     events: Vec<JournalEvent>,
     operations: BTreeMap<OperationId, SyncRecord>,
     acknowledgements: BTreeSet<OperationId>,
-    deliveries: BTreeMap<OperationId, DeliveryRecord>,
+    deliveries: BTreeMap<(Option<[u8; 32]>, OperationId), DeliveryRecord>,
 }
 
 impl SyncJournal {
@@ -190,6 +194,7 @@ impl SyncJournal {
             match frame.event.ok_or(JournalError::InvalidFrame)? {
                 journal_frame::Event::Operation(encoded) => {
                     let created_at_ms = encoded.created_at_ms;
+                    let received = encoded.received;
                     let record = decode_operation(encoded)?;
                     let id = record.operation_id;
 
@@ -199,7 +204,9 @@ impl SyncJournal {
                         }
                     } else {
                         operations.insert(id, record.clone());
-                        deliveries.insert(id, DeliveryRecord::new(id, created_at_ms));
+                        if !received {
+                            deliveries.insert((None, id), DeliveryRecord::new(id, created_at_ms));
+                        }
                         events.push(JournalEvent::Operation(record));
                     }
                 }
@@ -217,16 +224,25 @@ impl SyncJournal {
                 journal_frame::Event::Delivery(encoded) => {
                     let record = decode_delivery(encoded)?;
                     let id = record.operation_id;
-                    let previous = deliveries.get(&id).ok_or(JournalError::UnknownOperation)?;
-
-                    if !previous.state.can_transition_to(record.state)
-                        || record.created_at_ms != previous.created_at_ms
-                        || record.attempts < previous.attempts
+                    let key = (record.peer_node_id, id);
+                    if !operations.contains_key(&id) {
+                        return Err(JournalError::UnknownOperation);
+                    }
+                    if let Some(previous) = deliveries.get(&key) {
+                        if !previous.state.can_transition_to(record.state)
+                            || record.created_at_ms != previous.created_at_ms
+                            || record.attempts < previous.attempts
+                        {
+                            return Err(JournalError::InvalidDeliveryState);
+                        }
+                    } else if record.state != DeliveryState::Created
+                        || record.attempts != 0
+                        || record.next_attempt_at_ms.is_some()
                     {
                         return Err(JournalError::InvalidDeliveryState);
                     }
 
-                    deliveries.insert(id, record.clone());
+                    deliveries.insert(key, record.clone());
                     events.push(JournalEvent::Delivery(record));
                 }
             }
@@ -282,11 +298,101 @@ impl SyncJournal {
     }
 
     pub fn delivery(&self, id: &OperationId) -> Option<&DeliveryRecord> {
-        self.deliveries.get(id)
+        self.deliveries.get(&(None, *id))
     }
 
     pub fn delivery_records(&self) -> Vec<&DeliveryRecord> {
         self.deliveries.values().collect()
+    }
+
+    pub fn ensure_peer_delivery(
+        &mut self,
+        peer: [u8; 32],
+        id: OperationId,
+        created_at_ms: u64,
+    ) -> Result<(), JournalError> {
+        if !self.operations.contains_key(&id) {
+            return Err(JournalError::UnknownOperation);
+        }
+        let key = (Some(peer), id);
+        if self.deliveries.contains_key(&key) {
+            return Ok(());
+        }
+        let mut record = DeliveryRecord::new(id, created_at_ms);
+        record.peer_node_id = Some(peer);
+        self.persist_delivery(record)
+    }
+
+    pub fn peer_delivery(&self, peer: [u8; 32], id: &OperationId) -> Option<&DeliveryRecord> {
+        self.deliveries.get(&(Some(peer), *id))
+    }
+
+    pub fn pending_operations_for_peer(&self, peer: [u8; 32]) -> Vec<&SyncRecord> {
+        self.operations
+            .iter()
+            .filter(|(id, _)| {
+                self.peer_delivery(peer, id).is_none_or(|delivery| {
+                    !matches!(
+                        delivery.state,
+                        DeliveryState::Completed
+                            | DeliveryState::Expired
+                            | DeliveryState::Cancelled
+                    )
+                })
+            })
+            .map(|(_, record)| record)
+            .collect()
+    }
+
+    pub fn pending_count_for_peer(&self, peer: [u8; 32]) -> usize {
+        self.pending_operations_for_peer(peer).len()
+    }
+
+    pub fn transition_peer_delivery(
+        &mut self,
+        peer: [u8; 32],
+        id: OperationId,
+        next: DeliveryState,
+    ) -> Result<(), JournalError> {
+        let mut record = self
+            .peer_delivery(peer, &id)
+            .cloned()
+            .ok_or(JournalError::UnknownOperation)?;
+        record.transition(next).map_err(JournalError::Delivery)?;
+        self.persist_delivery(record)
+    }
+
+    pub fn schedule_peer_retry(
+        &mut self,
+        peer: [u8; 32],
+        id: OperationId,
+        policy: RetryPolicy,
+        now_ms: u64,
+    ) -> Result<u64, JournalError> {
+        let mut record = self
+            .peer_delivery(peer, &id)
+            .cloned()
+            .ok_or(JournalError::UnknownOperation)?;
+        let next = record
+            .schedule_retry(policy, now_ms)
+            .map_err(JournalError::Delivery)?;
+        self.persist_delivery(record)?;
+        Ok(next)
+    }
+
+    pub fn record_peer_transmission(
+        &mut self,
+        peer: [u8; 32],
+        id: OperationId,
+    ) -> Result<(), JournalError> {
+        let mut record = self
+            .peer_delivery(peer, &id)
+            .cloned()
+            .ok_or(JournalError::UnknownOperation)?;
+        record
+            .record_transmission()
+            .map_err(JournalError::Delivery)?;
+        self.persist_delivery(record)
     }
 
     /// Retrieves a durable operation by its stable operation ID.
@@ -301,7 +407,7 @@ impl SyncJournal {
     ) -> Result<(), JournalError> {
         let mut updated = self
             .deliveries
-            .get(&id)
+            .get(&(None, id))
             .cloned()
             .ok_or(JournalError::UnknownOperation)?;
 
@@ -313,7 +419,7 @@ impl SyncJournal {
     pub fn record_transmission(&mut self, id: OperationId) -> Result<(), JournalError> {
         let mut updated = self
             .deliveries
-            .get(&id)
+            .get(&(None, id))
             .cloned()
             .ok_or(JournalError::UnknownOperation)?;
 
@@ -332,7 +438,7 @@ impl SyncJournal {
     ) -> Result<u64, JournalError> {
         let mut updated = self
             .deliveries
-            .get(&id)
+            .get(&(None, id))
             .cloned()
             .ok_or(JournalError::UnknownOperation)?;
 
@@ -349,7 +455,7 @@ impl SyncJournal {
         policy: RetryPolicy,
         now_ms: u64,
     ) -> Result<usize, JournalError> {
-        let ids: Vec<OperationId> = self.deliveries.keys().copied().collect();
+        let ids: Vec<(Option<[u8; 32]>, OperationId)> = self.deliveries.keys().copied().collect();
         let mut expired = 0;
 
         for id in ids {
@@ -379,7 +485,8 @@ impl SyncJournal {
             event: Some(journal_frame::Event::Delivery(encoded)),
         })?;
 
-        self.deliveries.insert(record.operation_id, record.clone());
+        self.deliveries
+            .insert((record.peer_node_id, record.operation_id), record.clone());
         self.events.push(JournalEvent::Delivery(record));
         Ok(())
     }
@@ -407,6 +514,24 @@ impl SyncJournal {
         record: SyncRecord,
         created_at_ms: u64,
     ) -> Result<(), JournalError> {
+        self.append_operation_with_direction(record, created_at_ms, false)
+    }
+
+    pub fn append_received_operation(&mut self, record: SyncRecord) -> Result<(), JournalError> {
+        let created_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(u64::MAX as u128) as u64;
+        self.append_operation_with_direction(record, created_at_ms, true)
+    }
+
+    fn append_operation_with_direction(
+        &mut self,
+        record: SyncRecord,
+        created_at_ms: u64,
+        received: bool,
+    ) -> Result<(), JournalError> {
         record.validate()?;
 
         if let Some(existing) = self.operations.get(&record.operation_id) {
@@ -417,16 +542,18 @@ impl SyncJournal {
             };
         }
 
-        let encoded = encode_operation(&record, created_at_ms);
+        let encoded = encode_operation(&record, created_at_ms, received);
         self.append_frame(JournalFrame {
             schema_version: JOURNAL_SCHEMA_VERSION,
             event: Some(journal_frame::Event::Operation(encoded)),
         })?;
 
-        self.deliveries.insert(
-            record.operation_id,
-            DeliveryRecord::new(record.operation_id, created_at_ms),
-        );
+        if !received {
+            self.deliveries.insert(
+                (None, record.operation_id),
+                DeliveryRecord::new(record.operation_id, created_at_ms),
+            );
+        }
         self.operations.insert(record.operation_id, record.clone());
         self.events.push(JournalEvent::Operation(record));
         Ok(())
@@ -472,7 +599,7 @@ impl SyncJournal {
     }
 }
 
-fn encode_operation(record: &SyncRecord, created_at_ms: u64) -> JournalOperation {
+fn encode_operation(record: &SyncRecord, created_at_ms: u64, received: bool) -> JournalOperation {
     JournalOperation {
         operation_id: record.operation_id.to_vec(),
         resource_id: record.resource_id.as_bytes().to_vec(),
@@ -492,6 +619,7 @@ fn encode_operation(record: &SyncRecord, created_at_ms: u64) -> JournalOperation
         },
         payload: record.payload.clone(),
         created_at_ms,
+        received,
     }
 }
 
@@ -562,6 +690,7 @@ fn encode_delivery(record: &DeliveryRecord) -> JournalDelivery {
         created_at_ms: record.created_at_ms,
         attempts: record.attempts,
         next_attempt_at_ms: record.next_attempt_at_ms,
+        peer_node_id: record.peer_node_id.map(|id| id.to_vec()),
     }
 }
 
@@ -580,7 +709,13 @@ fn decode_delivery(encoded: JournalDelivery) -> Result<DeliveryRecord, JournalEr
         _ => return Err(JournalError::InvalidDeliveryState),
     };
 
+    let peer_node_id = encoded
+        .peer_node_id
+        .map(|bytes| bytes.try_into().map_err(|_| JournalError::InvalidOperation))
+        .transpose()?;
+
     Ok(DeliveryRecord {
+        peer_node_id,
         operation_id: decode_operation_id(&encoded.operation_id)?,
         state,
         created_at_ms: encoded.created_at_ms,
@@ -838,6 +973,73 @@ mod tests {
             journal.append_operation(record),
             Err(JournalError::InvalidOperation)
         );
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn peer_deliveries_are_isolated_and_recover_after_restart() {
+        let path = temp_path("peer-delivery-isolation");
+        let peer_a = [1u8; 32];
+        let peer_b = [2u8; 32];
+        let id = [9u8; 16];
+
+        {
+            let mut journal = SyncJournal::open(&path).unwrap();
+            journal.append_operation_at(test_record(), 100).unwrap();
+            journal.ensure_peer_delivery(peer_a, id, 100).unwrap();
+            journal.ensure_peer_delivery(peer_b, id, 100).unwrap();
+
+            for state in [
+                DeliveryState::Queued,
+                DeliveryState::Transmitted,
+                DeliveryState::Received,
+                DeliveryState::Accepted,
+                DeliveryState::Completed,
+            ] {
+                journal.transition_peer_delivery(peer_a, id, state).unwrap();
+            }
+
+            assert_eq!(
+                journal.peer_delivery(peer_a, &id).unwrap().state,
+                DeliveryState::Completed
+            );
+            assert_eq!(
+                journal.peer_delivery(peer_b, &id).unwrap().state,
+                DeliveryState::Created
+            );
+            assert_eq!(journal.pending_count_for_peer(peer_a), 0);
+            assert_eq!(journal.pending_count_for_peer(peer_b), 1);
+        }
+
+        let journal = SyncJournal::open(&path).unwrap();
+        assert_eq!(
+            journal.peer_delivery(peer_a, &id).unwrap().state,
+            DeliveryState::Completed
+        );
+        assert_eq!(
+            journal.peer_delivery(peer_b, &id).unwrap().state,
+            DeliveryState::Created
+        );
+        assert_eq!(journal.pending_count_for_peer(peer_a), 0);
+        assert_eq!(journal.pending_count_for_peer(peer_b), 1);
+
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+    #[test]
+    fn received_operations_do_not_create_outbound_deliveries() {
+        let path = temp_path("received-no-outbound");
+        let mut journal = SyncJournal::open(&path).unwrap();
+        journal.append_received_operation(test_record()).unwrap();
+
+        assert_eq!(journal.operation_count(), 1);
+        assert!(journal.delivery(&[9u8; 16]).is_none());
+        assert_eq!(journal.pending_count_for_peer([3u8; 32]), 1);
+
+        drop(journal);
+        let journal = SyncJournal::open(&path).unwrap();
+        assert!(journal.delivery(&[9u8; 16]).is_none());
 
         drop(journal);
         std::fs::remove_file(path).unwrap();
