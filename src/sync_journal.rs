@@ -331,14 +331,8 @@ impl SyncJournal {
         self.operations
             .iter()
             .filter(|(id, _)| {
-                self.peer_delivery(peer, id).is_none_or(|delivery| {
-                    !matches!(
-                        delivery.state,
-                        DeliveryState::Completed
-                            | DeliveryState::Expired
-                            | DeliveryState::Cancelled
-                    )
-                })
+                self.peer_delivery(peer, id)
+                    .is_none_or(|delivery| !delivery.state.is_terminal())
             })
             .map(|(_, record)| record)
             .collect()
@@ -977,6 +971,42 @@ mod tests {
         drop(journal);
         std::fs::remove_file(path).unwrap();
     }
+    #[test]
+    fn rejected_and_failed_peer_deliveries_are_not_pending() {
+        let path = temp_path("terminal-peer-deliveries");
+        let peer = [4u8; 32];
+        let mut journal = SyncJournal::open(&path).unwrap();
+        for (id, terminal) in [
+            ([10u8; 16], DeliveryState::Rejected),
+            ([11u8; 16], DeliveryState::Failed),
+        ] {
+            let mut record = test_record();
+            record.operation_id = id;
+            journal.append_operation_at(record, 100).unwrap();
+            journal.ensure_peer_delivery(peer, id, 100).unwrap();
+            journal
+                .transition_peer_delivery(peer, id, DeliveryState::Queued)
+                .unwrap();
+            journal
+                .transition_peer_delivery(peer, id, DeliveryState::Transmitted)
+                .unwrap();
+            journal
+                .transition_peer_delivery(peer, id, DeliveryState::Received)
+                .unwrap();
+            if terminal == DeliveryState::Failed {
+                journal
+                    .transition_peer_delivery(peer, id, DeliveryState::Accepted)
+                    .unwrap();
+            }
+            journal
+                .transition_peer_delivery(peer, id, terminal)
+                .unwrap();
+        }
+        assert_eq!(journal.pending_count_for_peer(peer), 0);
+        drop(journal);
+        std::fs::remove_file(path).unwrap();
+    }
+
     #[test]
     fn peer_deliveries_are_isolated_and_recover_after_restart() {
         let path = temp_path("peer-delivery-isolation");
