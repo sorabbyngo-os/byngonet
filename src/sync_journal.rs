@@ -229,9 +229,18 @@ impl SyncJournal {
                         return Err(JournalError::UnknownOperation);
                     }
                     if let Some(previous) = deliveries.get(&key) {
+                        let attempts_valid = if record.state == DeliveryState::Transmitted {
+                            previous.attempts.checked_add(1) == Some(record.attempts)
+                        } else {
+                            record.attempts == previous.attempts
+                        };
                         if !previous.state.can_transition_to(record.state)
                             || record.created_at_ms != previous.created_at_ms
-                            || record.attempts < previous.attempts
+                            || !attempts_valid
+                            || (record.state == DeliveryState::Queued
+                                && (record.attempts > 0) != record.next_attempt_at_ms.is_some())
+                            || (record.state != DeliveryState::Queued
+                                && record.next_attempt_at_ms.is_some())
                         {
                             return Err(JournalError::InvalidDeliveryState);
                         }
@@ -1027,7 +1036,11 @@ mod tests {
                 DeliveryState::Accepted,
                 DeliveryState::Completed,
             ] {
-                journal.transition_peer_delivery(peer_a, id, state).unwrap();
+                if state == DeliveryState::Transmitted {
+                    journal.record_peer_transmission(peer_a, id).unwrap();
+                } else {
+                    journal.transition_peer_delivery(peer_a, id, state).unwrap();
+                }
             }
 
             assert_eq!(
