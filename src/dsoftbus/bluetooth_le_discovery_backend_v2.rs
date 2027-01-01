@@ -200,7 +200,7 @@ impl DiscoveryBackend for BluetoothLeDiscoveryBackendV2 {
                 Ok(())
             }
             Err(_) => {
-                let _ = self.registry.end_session();
+                self.registry.end_session().map_err(Self::map_registry)?;
                 Err(BackendError::BackendUnavailable)
             }
         }
