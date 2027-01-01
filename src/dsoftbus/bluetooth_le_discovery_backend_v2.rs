@@ -352,6 +352,30 @@ mod tests {
         Ok(Box::new(FakeScanner(Mutex::new(VecDeque::from([packet])))))
     }
 
+    struct RetryStopScanner(bool);
+
+    impl LeScanner for RetryStopScanner {
+        fn try_poll_event<'a>(
+            &self,
+            _: &'a mut [u8; MAX_HCI_EVENT_BYTES],
+        ) -> io::Result<Option<HciEvent<'a>>> {
+            Ok(None)
+        }
+
+        fn stop(&mut self, _: Instant) -> io::Result<()> {
+            if !self.0 {
+                self.0 = true;
+                Err(io::Error::other("injected stop failure"))
+            } else {
+                Ok(())
+            }
+        }
+    }
+
+    fn retry_stop_scanner(_: u16, _: u16, _: u16, _: Instant) -> io::Result<Box<dyn LeScanner>> {
+        Ok(Box::new(RetryStopScanner(false)))
+    }
+
     fn failing_scanner(_: u16, _: u16, _: u16, _: Instant) -> io::Result<Box<dyn LeScanner>> {
         Err(io::Error::other("injected scanner failure"))
     }
@@ -398,6 +422,40 @@ mod tests {
         backend.poll(later, &mut next_sink).unwrap();
         assert!(backend.registry.resolve(handle, later).is_err());
         backend.stop().unwrap();
+    }
+
+    #[test]
+    fn failed_stop_preserves_state_for_retry() {
+        let now = Instant::now();
+        let mut backend = BluetoothLeDiscoveryBackendV2::new(
+            CandidateBackendId::new(79),
+            0,
+            0x1001,
+            0x0010,
+            0x0010,
+        )
+        .unwrap();
+        backend.set_scanner_factory(retry_stop_scanner);
+        backend
+            .start(
+                DiscoverySessionConfig::new(2).unwrap(),
+                DiscoveryBackendContext::new(now, Duration::from_secs(5), 2),
+            )
+            .unwrap();
+
+        assert_eq!(backend.stop(), Err(BackendError::BackendFailure));
+        assert!(backend.session.is_some());
+        assert!(backend.scanner.is_some());
+        assert!(
+            backend
+                .registry
+                .resolve(BackendCandidateHandle::new(backend.backend_id(), 0), now,)
+                .is_err()
+        );
+
+        backend.stop().unwrap();
+        assert!(backend.session.is_none());
+        assert!(backend.scanner.is_none());
     }
 
     #[test]
