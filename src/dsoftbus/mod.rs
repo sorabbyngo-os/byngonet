@@ -1,5 +1,6 @@
 //! Byngonet device-to-device communication primitives.
 
+pub mod bluetooth_transport_v2;
 mod candidate_registry_v2;
 pub mod connector_v2;
 pub mod discovery_backend_v2;
@@ -23,3 +24,7 @@ pub use discovery_coordinator_v2::{CoordinatorError, CoordinatorState};
 pub use secure_connection_v2::{
     ManagedConnectionStateV2, SecureConnectionManager, SecureConnectionManagerError,
 };
+
+pub mod bluetooth_address_backend_v2;
+
+pub mod bluetooth_connector_v2;

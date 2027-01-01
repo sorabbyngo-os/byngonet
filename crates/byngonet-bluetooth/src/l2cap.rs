@@ -1,6 +1,7 @@
 use std::io;
 use std::mem::size_of;
 use std::os::fd::{FromRawFd, OwnedFd};
+use std::time::Instant;
 
 const AF_BLUETOOTH: libc::c_int = 31;
 const BTPROTO_L2CAP: libc::c_int = 0;
@@ -98,6 +99,30 @@ pub fn connect(fd: &OwnedFd, address: &L2capAddress) -> io::Result<()> {
         Err(io::Error::last_os_error())
     } else {
         Ok(())
+    }
+}
+
+pub fn connect_until(
+    fd: &OwnedFd,
+    address: &L2capAddress,
+    deadline: Instant,
+) -> io::Result<()> {
+    match connect(fd, address) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if error.kind() == io::ErrorKind::WouldBlock
+                || matches!(
+                    error.raw_os_error(),
+                    Some(libc::EINPROGRESS) | Some(libc::EALREADY)
+                ) =>
+        {
+            wait_writable(fd, deadline)?;
+            if let Some(error) = take_socket_error(fd)? {
+                return Err(error);
+            }
+            Ok(())
+        }
+        Err(error) => Err(error),
     }
 }
 
@@ -215,6 +240,66 @@ pub fn receive_record(fd: &OwnedFd) -> io::Result<Vec<u8>> {
     Ok(buffer)
 }
 
+fn wait_ready(fd: &OwnedFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
+    loop {
+        let remaining = deadline.checked_duration_since(Instant::now())
+            .filter(|duration| !duration.is_zero())
+            .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
+        let millis = remaining.as_millis()
+            .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
+            .clamp(1, i32::MAX as u128) as i32;
+        let mut descriptor = libc::pollfd {
+            fd: std::os::fd::AsRawFd::as_raw_fd(fd),
+            events,
+            revents: 0,
+        };
+        let result = unsafe { libc::poll(&mut descriptor, 1, millis) };
+        if result > 0 {
+            if descriptor.revents & libc::POLLNVAL != 0 {
+                return Err(io::Error::from(io::ErrorKind::InvalidInput));
+            }
+            if descriptor.revents & (events | libc::POLLERR | libc::POLLHUP) != 0 {
+                return Ok(());
+            }
+        } else if result == 0 {
+            continue;
+        } else {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+    }
+}
+
+pub fn wait_readable(fd: &OwnedFd, deadline: Instant) -> io::Result<()> {
+    wait_ready(fd, libc::POLLIN, deadline)
+}
+
+pub fn wait_writable(fd: &OwnedFd, deadline: Instant) -> io::Result<()> {
+    wait_ready(fd, libc::POLLOUT, deadline)
+}
+
+pub fn send_record_until(fd: &OwnedFd, record: &[u8], deadline: Instant) -> io::Result<usize> {
+    loop {
+        wait_writable(fd, deadline)?;
+        match send_record(fd, record) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+}
+
+pub fn receive_record_until(fd: &OwnedFd, deadline: Instant) -> io::Result<Vec<u8>> {
+    loop {
+        wait_readable(fd, deadline)?;
+        match receive_record(fd) {
+            Err(error) if error.kind() == io::ErrorKind::WouldBlock => continue,
+            result => return result,
+        }
+    }
+}
+
 pub fn any_address(psm: u16) -> io::Result<L2capAddress> {
     L2capAddress::new([0; 6], psm, 0)
 }
@@ -270,6 +355,15 @@ mod tests {
         assert_eq!(
             decode_peer_address(peer).unwrap_err().kind(),
             io::ErrorKind::InvalidData
+        );
+    }
+
+    #[test]
+    fn readiness_wait_rejects_expired_deadline() {
+        let fd = socket().unwrap();
+        assert_eq!(
+            wait_readable(&fd, Instant::now()).unwrap_err().kind(),
+            io::ErrorKind::TimedOut
         );
     }
 
