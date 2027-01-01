@@ -314,9 +314,10 @@ impl DiscoveryBackend for BluetoothLeDiscoveryBackendV2 {
             return Ok(());
         }
         self.stop_scanner()?;
+        self.registry.end_session().map_err(Self::map_registry)?;
         self.session = None;
         self.candidates.clear();
-        self.registry.end_session().map_err(Self::map_registry)
+        Ok(())
     }
 }
 
