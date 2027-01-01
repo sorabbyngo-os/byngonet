@@ -979,7 +979,7 @@ mod tests {
             }
         }
 
-        fn with_start_failure(mut self) -> Self {
+        fn with_start_failure(self) -> Self {
             self.fail_start.set(true);
             self
         }
@@ -989,7 +989,7 @@ mod tests {
             self
         }
 
-        fn with_observation(mut self, handle_value: u128) -> Self {
+        fn with_observation(self, handle_value: u128) -> Self {
             self.emit_enabled.set(true);
             self.handle_value.set(handle_value);
             self
@@ -1166,10 +1166,7 @@ mod tests {
         }
     }
 
-    fn coordinator_with_candidate(
-        max_connections: usize,
-        handle_value: u128,
-    ) -> (
+    type CoordinatorWithCandidate = (
         DiscoveryCoordinator,
         Instant,
         CandidateId,
@@ -1177,7 +1174,12 @@ mod tests {
         Rc<Cell<bool>>,
         Rc<Cell<usize>>,
         Rc<Cell<usize>>,
-    ) {
+    );
+
+    fn coordinator_with_candidate(
+        max_connections: usize,
+        handle_value: u128,
+    ) -> CoordinatorWithCandidate {
         let mut coordinator = DiscoveryCoordinator::new_with_connection_limit(
             DiscoveryLimits::new(Duration::from_secs(60), Duration::from_secs(10), 8).unwrap(),
             DiscoverySessionConfig::new(16).unwrap(),

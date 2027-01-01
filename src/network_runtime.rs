@@ -427,7 +427,7 @@ mod tests {
         )
         .unwrap();
 
-        Ok::<_, ()>((runtime, directory)).unwrap()
+        (runtime, directory)
     }
 
     #[test]

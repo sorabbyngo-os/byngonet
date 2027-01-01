@@ -153,7 +153,7 @@ impl TcpTlsServerTransport {
 
             self.connection
                 .process_new_packets()
-                .map_err(|error| ConnectorError::ConnectionFailed)?;
+                .map_err(|_| ConnectorError::ConnectionFailed)?;
         }
 
         while self.connection.wants_write() {

@@ -37,3 +37,5 @@ pub mod transfer;
 pub mod transfer_storage;
 
 pub mod sync_inventory_wire;
+
+pub use byngonet_bluetooth;

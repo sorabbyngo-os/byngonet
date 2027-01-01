@@ -66,7 +66,7 @@ impl ReadyStores {
 /// Result of opening the existing security stores.
 pub enum BootstrapState {
     /// Both authenticated records were loaded successfully.
-    Ready(ReadyStores),
+    Ready(Box<ReadyStores>),
 
     /// At least one record is absent. Store handles have been dropped,
     /// releasing their locks before this state is returned.
@@ -222,12 +222,12 @@ fn bootstrap_with_providers(
         None => unreachable!("missing authority was handled above"),
     };
 
-    Ok(BootstrapState::Ready(ReadyStores {
+    Ok(BootstrapState::Ready(Box::new(ReadyStores {
         identity_store,
         authority_store,
         identity,
         authority,
-    }))
+    })))
 }
 
 #[cfg(test)]

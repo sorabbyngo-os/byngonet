@@ -1695,11 +1695,7 @@ mod tests {
                     let message = decode_security_message_v2(&encoded).unwrap();
                     initiator.accept_message(message).unwrap();
 
-                    loop {
-                        let Some(outbound) = initiator.take_outbound().unwrap() else {
-                            break;
-                        };
-
+                    while let Some(outbound) = initiator.take_outbound().unwrap() {
                         let (token, message) = outbound.into_parts();
                         let encoded = encode_security_message_v2(&message).unwrap();
 
@@ -2563,11 +2559,7 @@ mod tests {
                     let message = decode_security_message_v2(&encoded).unwrap();
                     initiator.accept_message(message).unwrap();
 
-                    loop {
-                        let Some(outbound) = initiator.take_outbound().unwrap() else {
-                            break;
-                        };
-
+                    while let Some(outbound) = initiator.take_outbound().unwrap() {
                         let (token, message) = outbound.into_parts();
                         let encoded = encode_security_message_v2(&message).unwrap();
 

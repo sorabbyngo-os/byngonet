@@ -180,6 +180,152 @@ impl Default for SyncDeliveryCoordinator {
     }
 }
 
+/// Executes a symmetric, inventory-driven synchronization round.
+pub fn synchronize_peer(
+    runtime: &mut NetworkRuntime<'_>,
+    connection_id: ConnectionId,
+    journal: &mut SyncJournal,
+    engine: &mut crate::sync::SyncEngine,
+    coordinator: &SyncDeliveryCoordinator,
+    now_ms: u64,
+    deadline: Instant,
+) -> Result<(), SyncCoordinatorError> {
+    let plan =
+        crate::sync_exchange::exchange_sync_inventory(runtime, connection_id, engine, deadline)
+            .map_err(SyncCoordinatorError::Inventory)?;
+
+    let peer = runtime
+        .peer_node_id(connection_id)
+        .ok_or(SyncCoordinatorError::InvalidState([0; 16]))?;
+    let peer = *peer.as_bytes();
+
+    journal.expire_deliveries(coordinator.retry_policy, now_ms)?;
+
+    // A matching authenticated inventory proves durable receipt when an ACK
+    // was lost after the peer applied the operation.
+    for id in &plan.operations_already_present {
+        if let Some(record) = journal.peer_delivery(peer, id) {
+            match record.state {
+                DeliveryState::Queued | DeliveryState::Transmitted => {
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Received)?;
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Accepted)?;
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
+                }
+                DeliveryState::Received => {
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Accepted)?;
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
+                }
+                DeliveryState::Accepted => {
+                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    for id in &plan.operations_to_send {
+        journal.ensure_peer_delivery(peer, *id, now_ms)?;
+        if journal
+            .peer_delivery(peer, id)
+            .is_some_and(|record| record.state == DeliveryState::Created)
+        {
+            journal.transition_peer_delivery(peer, *id, DeliveryState::Queued)?;
+        }
+    }
+    let ready: std::collections::BTreeSet<_> = journal
+        .delivery_records()
+        .into_iter()
+        .filter(|record| record.peer_node_id == Some(peer))
+        .filter(|record| {
+            matches!(record.state, DeliveryState::Created | DeliveryState::Queued)
+                && record.next_attempt_at_ms.is_none_or(|time| now_ms >= time)
+        })
+        .map(|record| record.operation_id)
+        .collect();
+    let mut outgoing: Vec<_> = plan
+        .operations_to_send
+        .into_iter()
+        .filter(|id| ready.contains(id))
+        .collect();
+    outgoing.sort_unstable();
+    outgoing.dedup();
+
+    let incoming = plan.operations_to_request;
+
+    // Both peers send before either waits to receive.
+    if !outgoing.is_empty() {
+        coordinator.transmit_ready_to_peer(
+            runtime,
+            connection_id,
+            journal,
+            peer,
+            &outgoing,
+            deadline,
+        )?;
+    }
+
+    let mut acknowledgements = Vec::new();
+    if !incoming.is_empty() {
+        let batch = receive_sync_batch(runtime, connection_id, deadline)
+            .map_err(SyncExchangeChannelError::Channel)?;
+        let received: std::collections::BTreeSet<_> = batch
+            .records
+            .iter()
+            .map(|record| record.operation_id)
+            .collect();
+        let expected: std::collections::BTreeSet<_> = incoming.iter().copied().collect();
+
+        if received != expected || received.len() != batch.records.len() {
+            return Err(SyncCoordinatorError::Channel(
+                SyncExchangeChannelError::Exchange(
+                    crate::sync_exchange::ExchangeError::UnknownOperation(
+                        batch
+                            .records
+                            .first()
+                            .map_or([0; 16], |record| record.operation_id),
+                    ),
+                ),
+            ));
+        }
+
+        let outcomes = receive_operations(journal, engine, batch.records).map_err(|error| {
+            SyncCoordinatorError::Channel(SyncExchangeChannelError::Exchange(error))
+        })?;
+
+        acknowledgements = incoming
+            .iter()
+            .zip(outcomes)
+            .map(|(id, _)| SyncAcknowledgement {
+                operation_id: *id,
+                outcome: SyncAckOutcome::Accepted,
+            })
+            .collect();
+    }
+
+    // Both peers send ACKs before either waits for ACKs.
+    if !acknowledgements.is_empty() {
+        send_sync_acknowledgements(
+            runtime,
+            connection_id,
+            &SyncAckBatch { acknowledgements },
+            deadline,
+        )
+        .map_err(|error| SyncCoordinatorError::Channel(SyncExchangeChannelError::Channel(error)))?;
+    }
+
+    if !outgoing.is_empty() {
+        coordinator.receive_acknowledgements(
+            runtime,
+            connection_id,
+            journal,
+            &outgoing,
+            deadline,
+        )?;
+    }
+
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -351,150 +497,4 @@ mod tests {
         drop(journal);
         std::fs::remove_file(path).unwrap();
     }
-}
-
-/// Executes a symmetric, inventory-driven synchronization round.
-pub fn synchronize_peer(
-    runtime: &mut NetworkRuntime<'_>,
-    connection_id: ConnectionId,
-    journal: &mut SyncJournal,
-    engine: &mut crate::sync::SyncEngine,
-    coordinator: &SyncDeliveryCoordinator,
-    now_ms: u64,
-    deadline: Instant,
-) -> Result<(), SyncCoordinatorError> {
-    let plan =
-        crate::sync_exchange::exchange_sync_inventory(runtime, connection_id, engine, deadline)
-            .map_err(SyncCoordinatorError::Inventory)?;
-
-    let peer = runtime
-        .peer_node_id(connection_id)
-        .ok_or(SyncCoordinatorError::InvalidState([0; 16]))?;
-    let peer = *peer.as_bytes();
-
-    journal.expire_deliveries(coordinator.retry_policy, now_ms)?;
-
-    // A matching authenticated inventory proves durable receipt when an ACK
-    // was lost after the peer applied the operation.
-    for id in &plan.operations_already_present {
-        if let Some(record) = journal.peer_delivery(peer, id) {
-            match record.state {
-                DeliveryState::Queued | DeliveryState::Transmitted => {
-                    journal.transition_peer_delivery(peer, *id, DeliveryState::Received)?;
-                    journal.transition_peer_delivery(peer, *id, DeliveryState::Accepted)?;
-                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
-                }
-                DeliveryState::Received => {
-                    journal.transition_peer_delivery(peer, *id, DeliveryState::Accepted)?;
-                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
-                }
-                DeliveryState::Accepted => {
-                    journal.transition_peer_delivery(peer, *id, DeliveryState::Completed)?;
-                }
-                _ => {}
-            }
-        }
-    }
-
-    for id in &plan.operations_to_send {
-        journal.ensure_peer_delivery(peer, *id, now_ms)?;
-        if journal
-            .peer_delivery(peer, id)
-            .is_some_and(|record| record.state == DeliveryState::Created)
-        {
-            journal.transition_peer_delivery(peer, *id, DeliveryState::Queued)?;
-        }
-    }
-    let ready: std::collections::BTreeSet<_> = journal
-        .delivery_records()
-        .into_iter()
-        .filter(|record| record.peer_node_id == Some(peer))
-        .filter(|record| {
-            matches!(record.state, DeliveryState::Created | DeliveryState::Queued)
-                && record.next_attempt_at_ms.is_none_or(|time| now_ms >= time)
-        })
-        .map(|record| record.operation_id)
-        .collect();
-    let mut outgoing: Vec<_> = plan
-        .operations_to_send
-        .into_iter()
-        .filter(|id| ready.contains(id))
-        .collect();
-    outgoing.sort_unstable();
-    outgoing.dedup();
-
-    let incoming = plan.operations_to_request;
-
-    // Both peers send before either waits to receive.
-    if !outgoing.is_empty() {
-        coordinator.transmit_ready_to_peer(
-            runtime,
-            connection_id,
-            journal,
-            peer,
-            &outgoing,
-            deadline,
-        )?;
-    }
-
-    let mut acknowledgements = Vec::new();
-    if !incoming.is_empty() {
-        let batch = receive_sync_batch(runtime, connection_id, deadline)
-            .map_err(SyncExchangeChannelError::Channel)?;
-        let received: std::collections::BTreeSet<_> = batch
-            .records
-            .iter()
-            .map(|record| record.operation_id)
-            .collect();
-        let expected: std::collections::BTreeSet<_> = incoming.iter().copied().collect();
-
-        if received != expected || received.len() != batch.records.len() {
-            return Err(SyncCoordinatorError::Channel(
-                SyncExchangeChannelError::Exchange(
-                    crate::sync_exchange::ExchangeError::UnknownOperation(
-                        batch
-                            .records
-                            .first()
-                            .map_or([0; 16], |record| record.operation_id),
-                    ),
-                ),
-            ));
-        }
-
-        let outcomes = receive_operations(journal, engine, batch.records).map_err(|error| {
-            SyncCoordinatorError::Channel(SyncExchangeChannelError::Exchange(error))
-        })?;
-
-        acknowledgements = incoming
-            .iter()
-            .zip(outcomes)
-            .map(|(id, _)| SyncAcknowledgement {
-                operation_id: *id,
-                outcome: SyncAckOutcome::Accepted,
-            })
-            .collect();
-    }
-
-    // Both peers send ACKs before either waits for ACKs.
-    if !acknowledgements.is_empty() {
-        send_sync_acknowledgements(
-            runtime,
-            connection_id,
-            &SyncAckBatch { acknowledgements },
-            deadline,
-        )
-        .map_err(|error| SyncCoordinatorError::Channel(SyncExchangeChannelError::Channel(error)))?;
-    }
-
-    if !outgoing.is_empty() {
-        coordinator.receive_acknowledgements(
-            runtime,
-            connection_id,
-            journal,
-            &outgoing,
-            deadline,
-        )?;
-    }
-
-    Ok(())
 }

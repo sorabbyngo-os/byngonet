@@ -166,7 +166,7 @@ impl IncomingFile {
         fs::hard_link(&self.staging_path, &self.destination_path)?;
 
         // Make the directory entry durable before removing the staging name.
-        File::open(&self.staging_path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
+        File::open(self.staging_path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
 
         fs::remove_file(&self.staging_path)?;
         self.published = true;

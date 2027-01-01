@@ -198,16 +198,13 @@ impl<E> CandidateRegistry<E> {
                 state.generation,
             );
 
-            if !state.entries.contains_key(&handle) {
-                state.entries.insert(
-                    handle,
-                    RegistryEntry {
-                        cell: Arc::new(EndpointCell {
-                            endpoint: Mutex::new(Some(endpoint)),
-                        }),
-                        expires_at,
-                    },
-                );
+            if let std::collections::hash_map::Entry::Vacant(entry) = state.entries.entry(handle) {
+                entry.insert(RegistryEntry {
+                    cell: Arc::new(EndpointCell {
+                        endpoint: Mutex::new(Some(endpoint)),
+                    }),
+                    expires_at,
+                });
                 return Ok(handle);
             }
         }
