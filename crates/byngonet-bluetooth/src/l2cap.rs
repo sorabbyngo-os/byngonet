@@ -102,11 +102,7 @@ pub fn connect(fd: &OwnedFd, address: &L2capAddress) -> io::Result<()> {
     }
 }
 
-pub fn connect_until(
-    fd: &OwnedFd,
-    address: &L2capAddress,
-    deadline: Instant,
-) -> io::Result<()> {
+pub fn connect_until(fd: &OwnedFd, address: &L2capAddress, deadline: Instant) -> io::Result<()> {
     match connect(fd, address) {
         Ok(()) => Ok(()),
         Err(error)
@@ -242,10 +238,12 @@ pub fn receive_record(fd: &OwnedFd) -> io::Result<Vec<u8>> {
 
 fn wait_ready(fd: &OwnedFd, events: libc::c_short, deadline: Instant) -> io::Result<()> {
     loop {
-        let remaining = deadline.checked_duration_since(Instant::now())
+        let remaining = deadline
+            .checked_duration_since(Instant::now())
             .filter(|duration| !duration.is_zero())
             .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))?;
-        let millis = remaining.as_millis()
+        let millis = remaining
+            .as_millis()
             .saturating_add(u128::from(remaining.subsec_nanos() % 1_000_000 != 0))
             .clamp(1, i32::MAX as u128) as i32;
         let mut descriptor = libc::pollfd {

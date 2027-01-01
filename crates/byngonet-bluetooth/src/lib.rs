@@ -4,3 +4,5 @@
 compile_error!("byngonet-bluetooth currently supports Linux only");
 
 pub mod l2cap;
+
+pub mod hci;

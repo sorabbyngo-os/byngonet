@@ -26,5 +26,6 @@ pub use secure_connection_v2::{
 };
 
 pub mod bluetooth_address_backend_v2;
+pub mod bluetooth_le_discovery_backend_v2;
 
 pub mod bluetooth_connector_v2;

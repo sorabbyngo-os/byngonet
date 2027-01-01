@@ -1,4 +1,5 @@
 use super::bluetooth_address_backend_v2::BluetoothAddressBackendV2;
+use super::bluetooth_le_discovery_backend_v2::BluetoothLeDiscoveryBackendV2;
 use super::bluetooth_transport_v2::BluetoothTransportV2;
 use super::candidate_registry_v2::{CandidateRegistry, CandidateRegistryError};
 use super::connector_v2::{CandidateConnector, ConnectedTransport, ConnectorError};
@@ -15,9 +16,20 @@ pub struct BluetoothConnectorV2 {
 
 impl BluetoothConnectorV2 {
     pub fn new(backend: &BluetoothAddressBackendV2) -> Self {
+        Self::from_registry(backend.backend_id(), backend.connector_registry())
+    }
+
+    pub fn new_le(backend: &BluetoothLeDiscoveryBackendV2) -> Self {
+        Self::from_registry(backend.backend_id(), backend.connector_registry())
+    }
+
+    pub(crate) fn from_registry(
+        backend_id: CandidateBackendId,
+        registry: CandidateRegistry<L2capAddress>,
+    ) -> Self {
         Self {
-            backend_id: backend.backend_id(),
-            registry: backend.connector_registry(),
+            backend_id,
+            registry,
         }
     }
 
