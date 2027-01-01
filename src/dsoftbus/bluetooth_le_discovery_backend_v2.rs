@@ -1,8 +1,9 @@
 use std::collections::HashMap;
+use std::io;
 use std::time::{Duration, Instant};
 
 use byngonet_bluetooth::hci::{
-    HciLeScanner, LeAdvertisingReport, MAX_HCI_EVENT_BYTES, MAX_LE_ADVERTISING_REPORTS,
+    HciEvent, HciLeScanner, LeAdvertisingReport, MAX_HCI_EVENT_BYTES, MAX_LE_ADVERTISING_REPORTS,
 };
 use byngonet_bluetooth::l2cap::L2capAddress;
 
@@ -16,6 +17,40 @@ use super::discovery_v2::CandidateBackendId;
 const START_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 const EVT_LE_META_EVENT: u8 = 0x3e;
 const LE_ADVERTISING_REPORT: u8 = 0x02;
+
+trait LeScanner {
+    fn try_poll_event<'a>(
+        &self,
+        buffer: &'a mut [u8; MAX_HCI_EVENT_BYTES],
+    ) -> io::Result<Option<HciEvent<'a>>>;
+    fn stop(&mut self, deadline: Instant) -> io::Result<()>;
+}
+
+impl LeScanner for HciLeScanner {
+    fn try_poll_event<'a>(
+        &self,
+        buffer: &'a mut [u8; MAX_HCI_EVENT_BYTES],
+    ) -> io::Result<Option<HciEvent<'a>>> {
+        HciLeScanner::try_poll_event(self, buffer)
+    }
+
+    fn stop(&mut self, deadline: Instant) -> io::Result<()> {
+        HciLeScanner::stop(self, deadline)
+    }
+}
+
+type ScannerFactory = fn(u16, u16, u16, Instant) -> io::Result<Box<dyn LeScanner>>;
+
+fn open_hci_scanner(
+    device: u16,
+    interval: u16,
+    window: u16,
+    deadline: Instant,
+) -> io::Result<Box<dyn LeScanner>> {
+    Ok(Box::new(HciLeScanner::start(
+        device, interval, window, deadline,
+    )?))
+}
 
 #[derive(Clone, Copy)]
 struct OwnedReport {
@@ -54,7 +89,8 @@ pub struct BluetoothLeDiscoveryBackendV2 {
     psm: u16,
     interval: u16,
     window: u16,
-    scanner: Option<HciLeScanner>,
+    scanner: Option<Box<dyn LeScanner>>,
+    scanner_factory: ScannerFactory,
     buffer: [u8; MAX_HCI_EVENT_BYTES],
     registry: CandidateRegistry<L2capAddress>,
     candidates: HashMap<([u8; 6], u8), RegisteredCandidate>,
@@ -84,11 +120,17 @@ impl BluetoothLeDiscoveryBackendV2 {
             interval,
             window,
             scanner: None,
+            scanner_factory: open_hci_scanner,
             buffer: [0; MAX_HCI_EVENT_BYTES],
             registry: CandidateRegistry::new(backend_id),
             candidates: HashMap::new(),
             session: None,
         })
+    }
+
+    #[cfg(test)]
+    fn set_scanner_factory(&mut self, factory: ScannerFactory) {
+        self.scanner_factory = factory;
     }
 
     pub(crate) fn connector_registry(&self) -> CandidateRegistry<L2capAddress> {
@@ -146,7 +188,7 @@ impl DiscoveryBackend for BluetoothLeDiscoveryBackendV2 {
         self.registry
             .begin_session(context)
             .map_err(Self::map_registry)?;
-        match HciLeScanner::start(self.device, self.interval, self.window, deadline) {
+        match (self.scanner_factory)(self.device, self.interval, self.window, deadline) {
             Ok(scanner) => {
                 self.scanner = Some(scanner);
                 self.candidates.clear();
@@ -275,5 +317,112 @@ impl DiscoveryBackend for BluetoothLeDiscoveryBackendV2 {
         self.session = None;
         self.candidates.clear();
         self.registry.end_session().map_err(Self::map_registry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::sync::Mutex;
+
+    struct FakeScanner(Mutex<VecDeque<Vec<u8>>>);
+
+    impl LeScanner for FakeScanner {
+        fn try_poll_event<'a>(
+            &self,
+            buffer: &'a mut [u8; MAX_HCI_EVENT_BYTES],
+        ) -> io::Result<Option<HciEvent<'a>>> {
+            let packet = self.0.lock().unwrap().pop_front();
+            let Some(packet) = packet else {
+                return Ok(None);
+            };
+            buffer[..packet.len()].copy_from_slice(&packet);
+            byngonet_bluetooth::hci::parse_event(&buffer[..packet.len()]).map(Some)
+        }
+
+        fn stop(&mut self, _: Instant) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn fake_scanner(_: u16, _: u16, _: u16, _: Instant) -> io::Result<Box<dyn LeScanner>> {
+        let packet = vec![0x04, 0x3e, 12, 0x02, 1, 0, 0, 1, 2, 3, 4, 5, 6, 0, 0xd0];
+        Ok(Box::new(FakeScanner(Mutex::new(VecDeque::from([packet])))))
+    }
+
+    fn failing_scanner(_: u16, _: u16, _: u16, _: Instant) -> io::Result<Box<dyn LeScanner>> {
+        Err(io::Error::other("injected scanner failure"))
+    }
+
+    #[test]
+    fn registers_connectable_advertisement_and_expires_candidate() {
+        let now = Instant::now();
+        let mut backend = BluetoothLeDiscoveryBackendV2::new(
+            CandidateBackendId::new(78),
+            0,
+            0x1001,
+            0x0010,
+            0x0010,
+        )
+        .unwrap();
+        backend.set_scanner_factory(fake_scanner);
+        backend
+            .start(
+                DiscoverySessionConfig::new(4).unwrap(),
+                DiscoveryBackendContext::new(now, Duration::from_secs(5), 4),
+            )
+            .unwrap();
+
+        let mut events = Vec::new();
+        let mut last = None;
+        let mut sink =
+            DiscoveryEventSink::new(backend.backend_id(), now, now, 4, &mut events, &mut last);
+        backend.poll(now, &mut sink).unwrap();
+        assert_eq!(events.len(), 1);
+        let handle = events[0].handle();
+        assert!(backend.registry.resolve(handle, now).is_ok());
+
+        let later = now + Duration::from_secs(5);
+        let mut next_events = Vec::new();
+        let mut next_last = None;
+        let mut next_sink = DiscoveryEventSink::new(
+            backend.backend_id(),
+            now,
+            later,
+            4,
+            &mut next_events,
+            &mut next_last,
+        );
+        backend.poll(later, &mut next_sink).unwrap();
+        assert!(backend.registry.resolve(handle, later).is_err());
+        backend.stop().unwrap();
+    }
+
+    #[test]
+    fn failed_start_leaves_backend_restartable() {
+        let now = Instant::now();
+        let mut backend = BluetoothLeDiscoveryBackendV2::new(
+            CandidateBackendId::new(77),
+            0,
+            0x1001,
+            0x0010,
+            0x0010,
+        )
+        .unwrap();
+        backend.set_scanner_factory(failing_scanner);
+        let config = DiscoverySessionConfig::new(2).unwrap();
+        let context = DiscoveryBackendContext::new(now, Duration::from_secs(5), 2);
+
+        assert_eq!(
+            backend.start(config, context),
+            Err(BackendError::BackendUnavailable)
+        );
+        assert_eq!(
+            backend.start(config, context),
+            Err(BackendError::BackendUnavailable)
+        );
+        assert!(backend.session.is_none());
+        assert!(backend.scanner.is_none());
     }
 }
