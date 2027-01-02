@@ -463,8 +463,16 @@ impl<'a> SecureConnectionManager<'a> {
                 false
             };
 
-            if should_close && self.coordinator.close_connection(connection_id).is_ok() {
-                self.connections.remove(&connection_id);
+            if should_close {
+                match self.coordinator.close_connection(connection_id) {
+                    Ok(()) => {
+                        self.connections.remove(&connection_id);
+                        self.cleanup_failures.remove(&connection_id);
+                    }
+                    Err(error) => {
+                        self.cleanup_failures.insert(connection_id, error);
+                    }
+                }
             }
         }
 
